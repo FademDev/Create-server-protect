@@ -1,0 +1,18 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.fadem.createserverprotect.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "plugin": "dev.fadem.createserverprotect.mixin.ProtectMixinPlugin",
+  "mixins": [
+    "HopperBlockEntityMixin",
+    "CreateWrenchMixin",
+    "StockTickerMixin",
+    "CreateLogisticsMixin",
+    "CreateContraptionMixin",
+    "SableSublevelMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

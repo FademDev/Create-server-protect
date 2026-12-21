@@ -1,0 +1,10 @@
+.gradle/
+build/
+run/
+*.log
+.idea/
+*.iml
+.vscode/
+config/
+create_server_protect.db
+create_server_protect.db-*
