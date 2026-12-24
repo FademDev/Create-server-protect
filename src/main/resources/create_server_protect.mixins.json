@@ -7,10 +7,15 @@
   "mixins": [
     "HopperBlockEntityMixin",
     "CreateWrenchMixin",
+    "PackageOrderRequestPacketMixin",
     "StockTickerMixin",
-    "CreateLogisticsMixin",
-    "CreateContraptionMixin",
-    "SableSublevelMixin"
+    "FunnelBlockEntityMixin",
+    "ChuteBlockEntityMixin",
+    "BlockBreakingMovementMixin",
+    "DeployerMovementMixin",
+    "HarvesterMovementMixin",
+    "SableSublevelMixin",
+    "SableSublevelRemoveMixin"
   ],
   "injectors": {
     "defaultRequire": 0

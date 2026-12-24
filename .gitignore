@@ -5,6 +5,6 @@ run/
 .idea/
 *.iml
 .vscode/
-config/
+/config/
 create_server_protect.db
 create_server_protect.db-*
