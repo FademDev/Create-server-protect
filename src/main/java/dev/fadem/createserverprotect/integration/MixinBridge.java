@@ -3,6 +3,7 @@ package dev.fadem.createserverprotect.integration;
 import dev.fadem.createserverprotect.CreateServerProtect;
 import dev.fadem.createserverprotect.config.ProtectConfig;
 import dev.fadem.createserverprotect.db.AsyncLogQueue;
+import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -44,6 +45,8 @@ public final class MixinBridge {
     private static volatile Method posePositionMethod;
 
     private MixinBridge() {}
+
+    public record BucketPickupSnapshot(BlockPos pos, BlockState state) {}
 
     // -------------------------------------------------------------------------
     // Stock Ticker requester context

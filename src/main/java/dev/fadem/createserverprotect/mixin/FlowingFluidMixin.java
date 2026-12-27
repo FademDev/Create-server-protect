@@ -8,10 +8,12 @@ import dev.fadem.createserverprotect.db.LogRecords.BlockAction;
 import dev.fadem.createserverprotect.db.LogRecords.BlockLogRecord;
 import dev.fadem.createserverprotect.integration.SublevelTracker;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FlowingFluid;
+import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -24,8 +26,21 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(FlowingFluid.class)
 public abstract class FlowingFluidMixin {
 
-    @Inject(method = "beforeDestroyingBlock(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V", at = @At("HEAD"))
-    private void csp$onFluidDestroyBlock(LevelAccessor levelAccessor, BlockPos pos, BlockState state, CallbackInfo ci) {
+    @Inject(
+            method = "spreadTo(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/Direction;Lnet/minecraft/world/level/material/FluidState;)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/material/FlowingFluid;beforeDestroyingBlock(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V"
+            )
+    )
+    private void csp$onFluidDestroyBlock(
+            LevelAccessor levelAccessor,
+            BlockPos pos,
+            BlockState state,
+            Direction direction,
+            FluidState newFluidState,
+            CallbackInfo ci
+    ) {
         if (!(levelAccessor instanceof Level level) || level.isClientSide() || state.isAir()) {
             return;
         }
@@ -35,7 +50,7 @@ public abstract class FlowingFluidMixin {
         AsyncLogQueue queue = CreateServerProtect.getQueue();
         if (queue == null) return;
 
-        BlockState fluidBlock = ((FlowingFluid) (Object) this).getSource().defaultFluidState().createLegacyBlock();
+        BlockState fluidBlock = newFluidState.createLegacyBlock();
         SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, pos);
 
         queue.enqueueBlock(new BlockLogRecord(

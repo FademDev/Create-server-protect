@@ -6,6 +6,7 @@ import dev.fadem.createserverprotect.db.AsyncLogQueue;
 import dev.fadem.createserverprotect.db.BlockStateCodec;
 import dev.fadem.createserverprotect.db.LogRecords.BlockAction;
 import dev.fadem.createserverprotect.db.LogRecords.BlockLogRecord;
+import dev.fadem.createserverprotect.integration.MixinBridge.BucketPickupSnapshot;
 import dev.fadem.createserverprotect.integration.SublevelTracker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.InteractionHand;
@@ -40,10 +41,7 @@ public abstract class BucketItemMixin {
     private static final ThreadLocal<BlockState> CSP_BEFORE_EMPTY = new ThreadLocal<>();
 
     @Unique
-    private static final ThreadLocal<PickupSnapshot> CSP_BEFORE_PICKUP = new ThreadLocal<>();
-
-    @Unique
-    private record PickupSnapshot(BlockPos pos, BlockState state) {}
+    private static final ThreadLocal<BucketPickupSnapshot> CSP_BEFORE_PICKUP = new ThreadLocal<>();
 
     @Inject(method = "emptyContents(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/BlockHitResult;)Z", at = @At("HEAD"))
     private void csp$captureBeforeEmpty(
@@ -129,7 +127,7 @@ public abstract class BucketItemMixin {
             CSP_BEFORE_PICKUP.remove();
             return;
         }
-        CSP_BEFORE_PICKUP.set(new PickupSnapshot(hitPos.immutable(), state));
+        CSP_BEFORE_PICKUP.set(new BucketPickupSnapshot(hitPos.immutable(), state));
     }
 
     @Inject(method = "use(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;", at = @At("RETURN"))
@@ -139,7 +137,7 @@ public abstract class BucketItemMixin {
             InteractionHand hand,
             CallbackInfoReturnable<InteractionResultHolder<ItemStack>> cir
     ) {
-        PickupSnapshot snap = CSP_BEFORE_PICKUP.get();
+        BucketPickupSnapshot snap = CSP_BEFORE_PICKUP.get();
         CSP_BEFORE_PICKUP.remove();
         if (snap == null || level.isClientSide() || !ProtectConfig.LOG_FLUIDS.get()) {
             return;
