@@ -145,4 +145,36 @@ public final class LogRecords {
             int limit,
             int offset
     ) {}
+
+    public record ContainerSnapshotRecord(
+            long id,
+            long timestamp,
+            String dimension,
+            int worldX,
+            int worldY,
+            int worldZ,
+            @Nullable String sublevelId,
+            @Nullable Integer localX,
+            @Nullable Integer localY,
+            @Nullable Integer localZ,
+            String blockEntityNbt,
+            boolean restored
+    ) {
+        public ContainerSnapshotRecord(
+                long timestamp,
+                String dimension,
+                int worldX,
+                int worldY,
+                int worldZ,
+                @Nullable String sublevelId,
+                @Nullable Integer localX,
+                @Nullable Integer localY,
+                @Nullable Integer localZ,
+                String blockEntityNbt,
+                boolean restored
+        ) {
+            this(0L, timestamp, dimension, worldX, worldY, worldZ,
+                    sublevelId, localX, localY, localZ, blockEntityNbt, restored);
+        }
+    }
 }

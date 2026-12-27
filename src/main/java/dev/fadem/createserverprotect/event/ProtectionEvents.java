@@ -5,17 +5,22 @@ import dev.fadem.createserverprotect.config.ProtectConfig;
 import dev.fadem.createserverprotect.db.BlockStateCodec;
 import dev.fadem.createserverprotect.db.LogRecords.BlockAction;
 import dev.fadem.createserverprotect.db.LogRecords.BlockLogRecord;
+import dev.fadem.createserverprotect.db.LogRecords.ContainerSnapshotRecord;
 import dev.fadem.createserverprotect.db.LogRecords.ItemAction;
 import dev.fadem.createserverprotect.db.LogRecords.ItemLogRecord;
+import dev.fadem.createserverprotect.integration.CreateItemTransportHook;
+import dev.fadem.createserverprotect.integration.CreateMechanismHook;
 import dev.fadem.createserverprotect.integration.SublevelTracker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -106,6 +111,7 @@ public class ProtectionEvents {
         int wz = ctx != null ? ctx.worldZ() : pos.getZ();
 
         if (ProtectConfig.LOG_BLOCKS.get()) {
+            CreateItemTransportHook.clearBlockOwner(dim, wx, wy, wz, ctx);
             BlockState oldState = event.getState();
             CreateServerProtect.getQueue().enqueueBlock(new BlockLogRecord(
                     now, dim, wx, wy, wz,
@@ -123,6 +129,7 @@ public class ProtectionEvents {
 
         // Snapshot container contents BEFORE block removal (supports both vanilla Container and NeoForge IItemHandler like Create Vaults)
         if (ProtectConfig.LOG_CONTAINER_BREAK_DROPS.get()) {
+            saveContainerSnapshot(level, pos, now, dim, wx, wy, wz, ctx);
             Map<String, Integer> counts = snapshotBlockInventory(level, pos);
             for (Map.Entry<String, Integer> entry : counts.entrySet()) {
                 CreateServerProtect.getQueue().enqueueItem(new ItemLogRecord(
@@ -147,17 +154,22 @@ public class ProtectionEvents {
         if (!ProtectConfig.LOG_BLOCKS.get()) return;
 
         BlockPos pos = event.getPos();
+        if (CreateMechanismHook.shouldSuppressPlaceForWrench(level, pos, event.getBlockSnapshot().getState(), event.getPlacedBlock())) {
+            return;
+        }
         Entity entity = event.getEntity();
         String actorUuid = entity != null ? entity.getUUID().toString() : "environment";
         String actorName = entity != null ? entity.getName().getString() : "Environment";
 
         SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, pos);
+        String dim = level.dimension().location().toString();
+        int wx = ctx != null ? ctx.worldX() : pos.getX();
+        int wy = ctx != null ? ctx.worldY() : pos.getY();
+        int wz = ctx != null ? ctx.worldZ() : pos.getZ();
+        CreateItemTransportHook.recordBlockPlaced(dim, wx, wy, wz, ctx, actorUuid, actorName);
         CreateServerProtect.getQueue().enqueueBlock(new BlockLogRecord(
                 System.currentTimeMillis(),
-                level.dimension().location().toString(),
-                ctx != null ? ctx.worldX() : pos.getX(),
-                ctx != null ? ctx.worldY() : pos.getY(),
-                ctx != null ? ctx.worldZ() : pos.getZ(),
+                dim, wx, wy, wz,
                 ctx != null ? ctx.sublevelId() : null,
                 ctx != null ? ctx.localX() : null,
                 ctx != null ? ctx.localY() : null,
@@ -179,7 +191,13 @@ public class ProtectionEvents {
         BlockPos pos = event.getPos();
         if (INSPECT_MODE.contains(player.getUUID())) {
             event.setCanceled(true);
-            sendInspectReport(player, level, pos, 1);
+            if (event.getHand() == InteractionHand.MAIN_HAND) {
+                sendInspectReport(player, level, pos, 1);
+            }
+            return;
+        }
+
+        if (event.getHand() != InteractionHand.MAIN_HAND) {
             return;
         }
 
@@ -254,8 +272,17 @@ public class ProtectionEvents {
         int limit = ProtectConfig.DEFAULT_LOOKUP_LIMIT.get();
         int offset = Math.max(0, page - 1) * limit;
 
-        List<BlockLogRecord> blocks = CreateServerProtect.getDatabase().queryBlocksAt(dim, queryX, queryY, queryZ, limit, offset);
-        List<ItemLogRecord> items = CreateServerProtect.getDatabase().queryItemsAt(dim, queryX, queryY, queryZ, limit, offset);
+        List<BlockLogRecord> blocks;
+        List<ItemLogRecord> items;
+        if (ctx != null) {
+            blocks = CreateServerProtect.getDatabase().queryBlocksInSublevel(
+                    ctx.sublevelId(), ctx.localX(), ctx.localY(), ctx.localZ(), limit, offset);
+            items = CreateServerProtect.getDatabase().queryItemsInSublevel(
+                    ctx.sublevelId(), ctx.localX(), ctx.localY(), ctx.localZ(), limit, offset);
+        } else {
+            blocks = CreateServerProtect.getDatabase().queryBlocksAt(dim, queryX, queryY, queryZ, limit, offset);
+            items = CreateServerProtect.getDatabase().queryItemsAt(dim, queryX, queryY, queryZ, limit, offset);
+        }
 
         String header = "§6[Protect] §eИстория блока §f" + queryX + " " + queryY + " " + queryZ + " §7(стр. " + page + ")";
         if (ctx != null) {
@@ -320,6 +347,45 @@ public class ProtectionEvents {
                             Component.literal("Нажмите, чтобы узнать текущие координаты саблевела " + r.sublevelId()))));
         }
         return line;
+    }
+
+    public static void saveContainerSnapshot(
+            Level level,
+            BlockPos pos,
+            long timestamp,
+            String dimension,
+            int worldX,
+            int worldY,
+            int worldZ,
+            @org.jetbrains.annotations.Nullable SublevelTracker.SublevelContext ctx
+    ) {
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be == null) return;
+        boolean isContainer = (be instanceof Container)
+                || level.getCapability(Capabilities.ItemHandler.BLOCK, pos, null) != null;
+        if (!isContainer) return;
+
+        Map<String, Integer> counts = snapshotBlockInventory(level, pos);
+        if (counts.isEmpty()) return;
+
+        try {
+            CompoundTag nbt = be.saveWithoutMetadata(level.registryAccess());
+            if (nbt != null && !nbt.isEmpty()) {
+                CreateServerProtect.getQueue().enqueueContainerSnapshot(new ContainerSnapshotRecord(
+                        timestamp,
+                        dimension,
+                        worldX, worldY, worldZ,
+                        ctx != null ? ctx.sublevelId() : null,
+                        ctx != null ? ctx.localX() : null,
+                        ctx != null ? ctx.localY() : null,
+                        ctx != null ? ctx.localZ() : null,
+                        nbt.toString(),
+                        false
+                ));
+            }
+        } catch (Throwable ignored) {
+            // Fall back to DROP_ON_BREAK item records if BlockEntity NBT serialization fails
+        }
     }
 
     public static Map<String, Integer> snapshotBlockInventory(Level level, BlockPos pos) {

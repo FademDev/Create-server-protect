@@ -3,6 +3,7 @@ package dev.fadem.createserverprotect.db;
 import dev.fadem.createserverprotect.config.ProtectConfig;
 import dev.fadem.createserverprotect.db.LogRecords.BlockAction;
 import dev.fadem.createserverprotect.db.LogRecords.BlockLogRecord;
+import dev.fadem.createserverprotect.db.LogRecords.ContainerSnapshotRecord;
 import dev.fadem.createserverprotect.db.LogRecords.ItemAction;
 import dev.fadem.createserverprotect.db.LogRecords.ItemLogRecord;
 import dev.fadem.createserverprotect.db.LogRecords.LookupQuery;
@@ -126,11 +127,27 @@ public class DatabaseManager implements AutoCloseable {
                 + "disassembled_at INTEGER NULL"
                 + ");";
 
+        String containerSnapshotsSql = "CREATE TABLE IF NOT EXISTS " + prefix + "container_snapshots ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "ts INTEGER NOT NULL, "
+                + "dimension TEXT NOT NULL, "
+                + "world_x INTEGER NOT NULL, "
+                + "world_y INTEGER NOT NULL, "
+                + "world_z INTEGER NOT NULL, "
+                + "sublevel_id TEXT NULL, "
+                + "local_x INTEGER NULL, "
+                + "local_y INTEGER NULL, "
+                + "local_z INTEGER NULL, "
+                + "block_entity_nbt TEXT NOT NULL, "
+                + "restored INTEGER NOT NULL DEFAULT 0"
+                + ");";
+
         synchronized (writeLock) {
             try (Connection conn = openConnection(); Statement st = conn.createStatement()) {
                 st.execute(blocksSql);
                 st.execute(itemsSql);
                 st.execute(sublevelsSql);
+                st.execute(containerSnapshotsSql);
 
                 // Forward-compatible column migrations for existing DB files
                 addColumnQuietly(st, prefix + "sublevels", "disassembled_by_uuid TEXT NULL");
@@ -139,13 +156,17 @@ public class DatabaseManager implements AutoCloseable {
 
                 st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "blocks_pos ON " + prefix + "blocks (dimension, world_x, world_y, world_z, ts);");
                 st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "blocks_sublevel ON " + prefix + "blocks (sublevel_id, ts);");
+                st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "blocks_sublevel_local ON " + prefix + "blocks (sublevel_id, local_x, local_y, local_z, ts);");
                 st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "blocks_actor ON " + prefix + "blocks (actor_name, ts);");
                 st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "blocks_rollback ON " + prefix + "blocks (dimension, rolled_back, sublevel_id, ts);");
 
                 st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "items_pos ON " + prefix + "items (dimension, world_x, world_y, world_z, ts);");
                 st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "items_sublevel ON " + prefix + "items (sublevel_id, ts);");
+                st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "items_sublevel_local ON " + prefix + "items (sublevel_id, local_x, local_y, local_z, ts);");
                 st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "items_actor ON " + prefix + "items (actor_name, ts);");
                 st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "items_item ON " + prefix + "items (item_id, ts);");
+
+                st.execute("CREATE INDEX IF NOT EXISTS idx_" + prefix + "csnap_pos ON " + prefix + "container_snapshots (dimension, world_x, world_y, world_z, restored, ts);");
             }
         }
 
@@ -320,6 +341,29 @@ public class DatabaseManager implements AutoCloseable {
         return out;
     }
 
+    public List<BlockLogRecord> queryBlocksInSublevel(String sublevelId, int localX, int localY, int localZ, int limit, int offset) {
+        String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back "
+                + "FROM " + prefix + "blocks WHERE sublevel_id = ? AND local_x = ? AND local_y = ? AND local_z = ? "
+                + "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?";
+        List<BlockLogRecord> out = new ArrayList<>();
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sublevelId);
+            ps.setInt(2, localX);
+            ps.setInt(3, localY);
+            ps.setInt(4, localZ);
+            ps.setInt(5, limit);
+            ps.setInt(6, offset);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(readBlockRecord(rs));
+                }
+            }
+        } catch (SQLException e) {
+            LOGGER.error("Failed to query block logs in sublevel {} local {},{},{}", sublevelId, localX, localY, localZ, e);
+        }
+        return out;
+    }
+
     public List<ItemLogRecord> queryItemsAt(String dimension, int x, int y, int z, int limit, int offset) {
         String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, item_id, item_count, extra_data "
                 + "FROM " + prefix + "items WHERE dimension = ? AND world_x = ? AND world_y = ? AND world_z = ? "
@@ -339,6 +383,29 @@ public class DatabaseManager implements AutoCloseable {
             }
         } catch (SQLException e) {
             LOGGER.error("Failed to query item logs at {} {},{},{}", dimension, x, y, z, e);
+        }
+        return out;
+    }
+
+    public List<ItemLogRecord> queryItemsInSublevel(String sublevelId, int localX, int localY, int localZ, int limit, int offset) {
+        String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, item_id, item_count, extra_data "
+                + "FROM " + prefix + "items WHERE sublevel_id = ? AND local_x = ? AND local_y = ? AND local_z = ? "
+                + "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?";
+        List<ItemLogRecord> out = new ArrayList<>();
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sublevelId);
+            ps.setInt(2, localX);
+            ps.setInt(3, localY);
+            ps.setInt(4, localZ);
+            ps.setInt(5, limit);
+            ps.setInt(6, offset);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(readItemRecord(rs));
+                }
+            }
+        } catch (SQLException e) {
+            LOGGER.error("Failed to query item logs in sublevel {} local {},{},{}", sublevelId, localX, localY, localZ, e);
         }
         return out;
     }
@@ -516,6 +583,169 @@ public class DatabaseManager implements AutoCloseable {
             LOGGER.error("Failed to count rollback candidates", e);
             return 0;
         }
+    }
+
+    public void insertContainerSnapshotsBatch(List<ContainerSnapshotRecord> records) {
+        if (records.isEmpty()) return;
+        String sql = "INSERT INTO " + prefix + "container_snapshots "
+                + "(ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, block_entity_nbt, restored) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        synchronized (writeLock) {
+            try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+                conn.setAutoCommit(false);
+                for (ContainerSnapshotRecord r : records) {
+                    ps.setLong(1, r.timestamp());
+                    ps.setString(2, r.dimension());
+                    ps.setInt(3, r.worldX());
+                    ps.setInt(4, r.worldY());
+                    ps.setInt(5, r.worldZ());
+                    setNullableString(ps, 6, r.sublevelId());
+                    setNullableInt(ps, 7, r.localX());
+                    setNullableInt(ps, 8, r.localY());
+                    setNullableInt(ps, 9, r.localZ());
+                    ps.setString(10, r.blockEntityNbt());
+                    ps.setInt(11, r.restored() ? 1 : 0);
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+                conn.commit();
+            } catch (SQLException e) {
+                LOGGER.error("Failed to insert container snapshot batch ({} records)", records.size(), e);
+            }
+        }
+    }
+
+    public Optional<ContainerSnapshotRecord> findContainerSnapshotForRollback(
+            String dimension, int x, int y, int z, long targetTimestamp
+    ) {
+        long minTs = targetTimestamp - 2000L;
+        long maxTs = targetTimestamp + 2000L;
+        String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, block_entity_nbt, restored "
+                + "FROM " + prefix + "container_snapshots "
+                + "WHERE dimension = ? AND world_x = ? AND world_y = ? AND world_z = ? "
+                + "AND restored = 0 AND ts BETWEEN ? AND ? "
+                + "ORDER BY ABS(ts - ?) ASC, id DESC LIMIT 1";
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, dimension);
+            ps.setInt(2, x);
+            ps.setInt(3, y);
+            ps.setInt(4, z);
+            ps.setLong(5, minTs);
+            ps.setLong(6, maxTs);
+            ps.setLong(7, targetTimestamp);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(new ContainerSnapshotRecord(
+                            rs.getLong("id"),
+                            rs.getLong("ts"),
+                            rs.getString("dimension"),
+                            rs.getInt("world_x"),
+                            rs.getInt("world_y"),
+                            rs.getInt("world_z"),
+                            rs.getString("sublevel_id"),
+                            getNullableInt(rs, "local_x"),
+                            getNullableInt(rs, "local_y"),
+                            getNullableInt(rs, "local_z"),
+                            rs.getString("block_entity_nbt"),
+                            rs.getInt("restored") != 0
+                    ));
+                }
+            }
+        } catch (SQLException e) {
+            LOGGER.error("Failed to find container snapshot at {} {},{},{}", dimension, x, y, z, e);
+        }
+        return Optional.empty();
+    }
+
+    public void markContainerSnapshotRestored(long id) {
+        String sql = "UPDATE " + prefix + "container_snapshots SET restored = 1 WHERE id = ?";
+        synchronized (writeLock) {
+            try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setLong(1, id);
+                ps.executeUpdate();
+            } catch (SQLException e) {
+                LOGGER.error("Failed to mark container snapshot {} as restored", id, e);
+            }
+        }
+    }
+
+    public List<ItemLogRecord> findDropOnBreakItemsNearTimestamp(
+            String dimension, int x, int y, int z, long targetTimestamp
+    ) {
+        long minTs = targetTimestamp - 2000L;
+        long maxTs = targetTimestamp + 2000L;
+        String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, item_id, item_count, extra_data "
+                + "FROM " + prefix + "items "
+                + "WHERE dimension = ? AND world_x = ? AND world_y = ? AND world_z = ? "
+                + "AND action = 'DROP_ON_BREAK' AND ts BETWEEN ? AND ? "
+                + "ORDER BY id ASC";
+        List<ItemLogRecord> out = new ArrayList<>();
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, dimension);
+            ps.setInt(2, x);
+            ps.setInt(3, y);
+            ps.setInt(4, z);
+            ps.setLong(5, minTs);
+            ps.setLong(6, maxTs);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(readItemRecord(rs));
+                }
+            }
+        } catch (SQLException e) {
+            LOGGER.error("Failed to query DROP_ON_BREAK items at {} {},{},{}", dimension, x, y, z, e);
+        }
+        return out;
+    }
+
+    public record OwnerInfo(String uuid, String name) {}
+
+    public Optional<OwnerInfo> findLastBlockPlacer(String dimension, int x, int y, int z) {
+        String sql = "SELECT actor_uuid, actor_name, action FROM " + prefix + "blocks "
+                + "WHERE dimension = ? AND world_x = ? AND world_y = ? AND world_z = ? "
+                + "AND action IN ('PLACE', 'BREAK', 'EXPLODE', 'WRENCH_REMOVE', 'CONTRAPTION_BREAK', 'CONTRAPTION_PLACE') "
+                + "ORDER BY ts DESC, id DESC LIMIT 1";
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, dimension);
+            ps.setInt(2, x);
+            ps.setInt(3, y);
+            ps.setInt(4, z);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String action = rs.getString("action");
+                    if ("PLACE".equals(action) || "CONTRAPTION_PLACE".equals(action)) {
+                        return Optional.of(new OwnerInfo(rs.getString("actor_uuid"), rs.getString("actor_name")));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            LOGGER.error("Failed to find last placer at {} {},{},{}", dimension, x, y, z, e);
+        }
+        return Optional.empty();
+    }
+
+    public Optional<OwnerInfo> findLastBlockPlacerInSublevel(String sublevelId, int localX, int localY, int localZ) {
+        String sql = "SELECT actor_uuid, actor_name, action FROM " + prefix + "blocks "
+                + "WHERE sublevel_id = ? AND local_x = ? AND local_y = ? AND local_z = ? "
+                + "AND action IN ('PLACE', 'BREAK', 'EXPLODE', 'WRENCH_REMOVE', 'CONTRAPTION_BREAK', 'CONTRAPTION_PLACE') "
+                + "ORDER BY ts DESC, id DESC LIMIT 1";
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sublevelId);
+            ps.setInt(2, localX);
+            ps.setInt(3, localY);
+            ps.setInt(4, localZ);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String action = rs.getString("action");
+                    if ("PLACE".equals(action) || "CONTRAPTION_PLACE".equals(action)) {
+                        return Optional.of(new OwnerInfo(rs.getString("actor_uuid"), rs.getString("actor_name")));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            LOGGER.error("Failed to find last placer in sublevel {} local {},{},{}", sublevelId, localX, localY, localZ, e);
+        }
+        return Optional.empty();
     }
 
     public void markBlockIdsRolledBack(List<Long> ids) {

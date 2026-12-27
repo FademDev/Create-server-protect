@@ -67,22 +67,24 @@ public abstract class HopperBlockEntityMixin {
         if (destination instanceof HopperBlockEntity hopperDest) {
             Level level = hopperDest.getLevel();
             if (level == null || level.isClientSide()) return;
-            BlockPos sourcePos = source instanceof BlockEntity be ? be.getBlockPos() : hopperDest.getBlockPos();
+            BlockPos hopperPos = hopperDest.getBlockPos();
+            BlockPos sourcePos = source instanceof BlockEntity be ? be.getBlockPos() : hopperPos;
             CreateItemTransportHook.recordTransfer(
-                    queue, level, sourcePos,
+                    queue, level, sourcePos, hopperPos,
                     ItemAction.HOPPER_EXTRACT, "Hopper",
                     movedStack,
-                    "to=" + hopperDest.getBlockPos().toShortString()
+                    "to=" + hopperPos.toShortString()
             );
         } else if (source instanceof HopperBlockEntity hopperSource) {
             Level level = hopperSource.getLevel();
             if (level == null || level.isClientSide()) return;
-            BlockPos destPos = destination instanceof BlockEntity be ? be.getBlockPos() : hopperSource.getBlockPos();
+            BlockPos hopperPos = hopperSource.getBlockPos();
+            BlockPos destPos = destination instanceof BlockEntity be ? be.getBlockPos() : hopperPos;
             CreateItemTransportHook.recordTransfer(
-                    queue, level, destPos,
+                    queue, level, destPos, hopperPos,
                     ItemAction.HOPPER_INSERT, "Hopper",
                     movedStack,
-                    "from=" + hopperSource.getBlockPos().toShortString()
+                    "from=" + hopperPos.toShortString()
             );
         }
     }

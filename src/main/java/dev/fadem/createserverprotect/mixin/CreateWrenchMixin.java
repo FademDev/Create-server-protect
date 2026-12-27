@@ -39,12 +39,14 @@ public abstract class CreateWrenchMixin {
             return;
         }
         CSP_WRENCH_BEFORE.set(level.getBlockState(context.getClickedPos()));
+        CreateMechanismHook.beginWrenchUse();
     }
 
     @Inject(method = "useOn", at = @At("RETURN"), require = 0)
     private void csp$logAfterWrench(UseOnContext context, CallbackInfoReturnable<InteractionResult> cir) {
         BlockState before = CSP_WRENCH_BEFORE.get();
         CSP_WRENCH_BEFORE.remove();
+        CreateMechanismHook.endWrenchUse();
         if (before == null || !ProtectConfig.LOG_CREATE_WRENCH.get()) return;
 
         InteractionResult result = cir.getReturnValue();
@@ -61,6 +63,7 @@ public abstract class CreateWrenchMixin {
 
         Player player = context.getPlayer();
         boolean removed = after.isAir();
+        CreateMechanismHook.markWrenchModified(level, pos);
         CreateMechanismHook.recordWrenchAction(queue, level, pos, player, before, removed ? null : after, removed);
     }
 }

@@ -9,6 +9,7 @@ import dev.fadem.createserverprotect.config.ProtectConfig;
 import dev.fadem.createserverprotect.db.BlockStateCodec;
 import dev.fadem.createserverprotect.db.LogRecords.BlockAction;
 import dev.fadem.createserverprotect.db.LogRecords.BlockLogRecord;
+import dev.fadem.createserverprotect.db.LogRecords.ContainerSnapshotRecord;
 import dev.fadem.createserverprotect.db.LogRecords.ItemLogRecord;
 import dev.fadem.createserverprotect.db.LogRecords.LookupQuery;
 import dev.fadem.createserverprotect.db.LogRecords.SublevelRecord;
@@ -17,14 +18,24 @@ import dev.fadem.createserverprotect.integration.SublevelTracker;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.TagParser;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Container;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.neoforge.capabilities.Capabilities;
+import net.neoforged.neoforge.items.IItemHandler;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -375,14 +386,43 @@ public final class ProtectCommands {
             List<BlockLogRecord> candidates = CreateServerProtect.getDatabase().queryRollbackCandidates(
                     dim, center.getX(), center.getY(), center.getZ(), finalRadius, sinceMillis, finalActor, maxBlocks);
 
+            record RollbackEntry(
+                    BlockLogRecord record,
+                    @org.jetbrains.annotations.Nullable ContainerSnapshotRecord snapshot,
+                    List<ItemLogRecord> fallbackItems
+            ) {}
+
+            List<RollbackEntry> entries = new ArrayList<>(candidates.size());
+            for (BlockLogRecord r : candidates) {
+                if (r.sublevelId() != null) continue;
+                ContainerSnapshotRecord snap = null;
+                List<ItemLogRecord> fallback = List.of();
+                if (r.action() == BlockAction.BREAK
+                        || r.action() == BlockAction.EXPLODE
+                        || r.action() == BlockAction.WRENCH_REMOVE
+                        || r.action() == BlockAction.CONTRAPTION_BREAK) {
+                    snap = CreateServerProtect.getDatabase()
+                            .findContainerSnapshotForRollback(dim, r.worldX(), r.worldY(), r.worldZ(), r.timestamp())
+                            .orElse(null);
+                    if (snap == null) {
+                        fallback = CreateServerProtect.getDatabase()
+                                .findDropOnBreakItemsNearTimestamp(dim, r.worldX(), r.worldY(), r.worldZ(), r.timestamp());
+                    }
+                }
+                entries.add(new RollbackEntry(r, snap, fallback));
+            }
+
             src.getServer().execute(() -> {
-                if (candidates.isEmpty()) {
+                if (entries.isEmpty()) {
                     src.sendSuccess(() -> Component.literal("§6[Protect] §7Подходящих обычных блоков для отката не найдено."), false);
                     return;
                 }
-                List<Long> revertedIds = new ArrayList<>(candidates.size());
+                List<Long> revertedIds = new ArrayList<>(entries.size());
+                List<Long> restoredSnapshotIds = new ArrayList<>();
                 int applied = 0;
-                for (BlockLogRecord r : candidates) {
+                int restoredContainers = 0;
+                for (RollbackEntry entry : entries) {
+                    BlockLogRecord r = entry.record();
                     // Safety guard: never roll back sub-level blocks
                     if (r.sublevelId() != null) continue;
                     BlockPos pos = new BlockPos(r.worldX(), r.worldY(), r.worldZ());
@@ -403,18 +443,108 @@ public final class ProtectCommands {
                         continue;
                     }
                     level.setBlock(pos, targetState, 3);
+                    if (entry.snapshot() != null) {
+                        if (restoreContainerFromSnapshot(level, pos, entry.snapshot())) {
+                            restoredSnapshotIds.add(entry.snapshot().id());
+                            restoredContainers++;
+                        }
+                    } else if (!entry.fallbackItems().isEmpty()) {
+                        if (restoreContainerFromItemLogs(level, pos, entry.fallbackItems())) {
+                            restoredContainers++;
+                        }
+                    }
                     revertedIds.add(r.id());
                     applied++;
                 }
 
                 final int finalApplied = applied;
-                CompletableFuture.runAsync(() -> CreateServerProtect.getDatabase().markBlockIdsRolledBack(revertedIds));
+                final int finalRestoredContainers = restoredContainers;
+                CompletableFuture.runAsync(() -> {
+                    CreateServerProtect.getDatabase().markBlockIdsRolledBack(revertedIds);
+                    for (Long snapId : restoredSnapshotIds) {
+                        CreateServerProtect.getDatabase().markContainerSnapshotRestored(snapId);
+                    }
+                });
+                String suffix = finalRestoredContainers > 0
+                        ? " §a(контейнеров с вещами: §f" + finalRestoredContainers + "§a)"
+                        : "";
                 src.sendSuccess(() -> Component.literal(
-                        "§6[Protect] §aОткачено §f" + finalApplied + " §aобычных блоков (с восстановлением BlockState)."), false);
+                        "§6[Protect] §aОткачено §f" + finalApplied + " §aобычных блоков (с восстановлением BlockState)." + suffix), false);
             });
         });
 
         return 1;
+    }
+
+    private static boolean restoreContainerFromSnapshot(ServerLevel level, BlockPos pos, ContainerSnapshotRecord snapshot) {
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be == null) return false;
+        try {
+            CompoundTag nbt = TagParser.parseTag(snapshot.blockEntityNbt());
+            nbt.putInt("x", pos.getX());
+            nbt.putInt("y", pos.getY());
+            nbt.putInt("z", pos.getZ());
+            be.loadWithComponents(nbt, level.registryAccess());
+            be.setChanged();
+            level.sendBlockUpdated(pos, level.getBlockState(pos), level.getBlockState(pos), 3);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean restoreContainerFromItemLogs(ServerLevel level, BlockPos pos, List<ItemLogRecord> items) {
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be == null) return false;
+
+        List<ItemStack> stacks = new ArrayList<>();
+        for (ItemLogRecord rec : items) {
+            ResourceLocation id = ResourceLocation.tryParse(rec.itemId());
+            if (id == null) continue;
+            Optional<Item> optItem = BuiltInRegistries.ITEM.getOptional(id);
+            if (optItem.isEmpty()) continue;
+            Item item = optItem.get();
+            int remaining = rec.count();
+            int maxStack = Math.max(1, item.getDefaultInstance().getMaxStackSize());
+            while (remaining > 0) {
+                int take = Math.min(remaining, maxStack);
+                stacks.add(new ItemStack(item, take));
+                remaining -= take;
+            }
+        }
+        if (stacks.isEmpty()) return false;
+
+        boolean placedAny = false;
+        if (be instanceof Container container) {
+            int slot = 0;
+            for (ItemStack stack : stacks) {
+                while (slot < container.getContainerSize() && !container.getItem(slot).isEmpty()) {
+                    slot++;
+                }
+                if (slot >= container.getContainerSize()) break;
+                container.setItem(slot++, stack);
+                placedAny = true;
+            }
+        } else {
+            IItemHandler handler = level.getCapability(Capabilities.ItemHandler.BLOCK, pos, null);
+            if (handler != null) {
+                for (ItemStack stack : stacks) {
+                    ItemStack rem = stack;
+                    for (int slot = 0; slot < handler.getSlots() && !rem.isEmpty(); slot++) {
+                        rem = handler.insertItem(slot, rem, false);
+                    }
+                    if (rem.getCount() < stack.getCount()) {
+                        placedAny = true;
+                    }
+                }
+            }
+        }
+
+        if (placedAny) {
+            be.setChanged();
+            level.sendBlockUpdated(pos, level.getBlockState(pos), level.getBlockState(pos), 3);
+        }
+        return placedAny;
     }
 
     private static @org.jetbrains.annotations.Nullable Integer parsePositiveInt(String val, @org.jetbrains.annotations.Nullable Integer fallback) {

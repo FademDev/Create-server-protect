@@ -2,6 +2,7 @@ package dev.fadem.createserverprotect.db;
 
 import dev.fadem.createserverprotect.config.ProtectConfig;
 import dev.fadem.createserverprotect.db.LogRecords.BlockLogRecord;
+import dev.fadem.createserverprotect.db.LogRecords.ContainerSnapshotRecord;
 import dev.fadem.createserverprotect.db.LogRecords.ItemAction;
 import dev.fadem.createserverprotect.db.LogRecords.ItemLogRecord;
 import dev.fadem.createserverprotect.db.LogRecords.SublevelRecord;
@@ -24,6 +25,7 @@ public class AsyncLogQueue implements AutoCloseable {
     private final DatabaseManager db;
     private final ConcurrentLinkedQueue<BlockLogRecord> blockQueue = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<ItemLogRecord> itemQueue = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<ContainerSnapshotRecord> containerSnapshotQueue = new ConcurrentLinkedQueue<>();
     private final Map<String, SublevelRecord> pendingSublevels = new ConcurrentHashMap<>();
     private final Map<AggKey, AggBucket> aggregatedItems = new ConcurrentHashMap<>();
     private final ScheduledExecutorService executor;
@@ -75,6 +77,10 @@ public class AsyncLogQueue implements AutoCloseable {
 
     public void enqueueItem(ItemLogRecord record) {
         itemQueue.add(record);
+    }
+
+    public void enqueueContainerSnapshot(ContainerSnapshotRecord record) {
+        containerSnapshotQueue.add(record);
     }
 
     /**
@@ -158,6 +164,11 @@ public class AsyncLogQueue implements AutoCloseable {
             db.insertItemsBatch(items);
         }
 
+        List<ContainerSnapshotRecord> snapshots = drain(containerSnapshotQueue, batchSize);
+        if (!snapshots.isEmpty()) {
+            db.insertContainerSnapshotsBatch(snapshots);
+        }
+
         if (!pendingSublevels.isEmpty()) {
             List<SublevelRecord> subs = new ArrayList<>();
             for (String key : new ArrayList<>(pendingSublevels.keySet())) {
@@ -196,7 +207,7 @@ public class AsyncLogQueue implements AutoCloseable {
                 hook.run();
             } catch (Throwable ignored) {}
         }
-        while (!blockQueue.isEmpty() || !itemQueue.isEmpty() || !pendingSublevels.isEmpty() || !aggregatedItems.isEmpty()) {
+        while (!blockQueue.isEmpty() || !itemQueue.isEmpty() || !containerSnapshotQueue.isEmpty() || !pendingSublevels.isEmpty() || !aggregatedItems.isEmpty()) {
             flush(true);
         }
     }
