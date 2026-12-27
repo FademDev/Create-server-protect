@@ -88,7 +88,7 @@ public final class ProtectCommands {
         CommandSourceStack src = ctx.getSource();
         src.sendSuccess(() -> Component.literal("§6[Protect] §eДоступные команды:"), false);
         src.sendSuccess(() -> Component.literal("§e/protect inspect §7— вкл/выкл режим проверки блока кликом"), false);
-        src.sendSuccess(() -> Component.literal("§e/protect lookup [u:ник] [r:радиус] [t:1h] [sub:id] [i:предмет] [a:действие] [type:blocks|items|all] [p:стр]"), false);
+        src.sendSuccess(() -> Component.literal("§e/protect lookup [u:ник] [r:радиус] [t:1h] [sub:id] [i:предмет] [a:действие] [type:blocks|items|fluids|all] [p:стр]"), false);
         src.sendSuccess(() -> Component.literal("§e/protect sublevel list [стр] §7— список физ. объектов и их текущие координаты"), false);
         src.sendSuccess(() -> Component.literal("§e/protect sublevel <id> §7— кто зафизичил, разобрал и где объект сейчас"), false);
         src.sendSuccess(() -> Component.literal("§e/protect rollback r:<рад> t:<время> [u:ник] [preview] §7— откат только обычных блоков"), false);
@@ -126,14 +126,24 @@ public final class ProtectCommands {
     }
 
     private static int cmdFlush(CommandContext<CommandSourceStack> ctx) {
-        SublevelTracker.flushAllPositionsOnShutdown(CreateServerProtect.getQueue());
-        CreateServerProtect.getQueue().flush(true);
+        var queue = CreateServerProtect.getQueue();
+        if (queue == null) {
+            ctx.getSource().sendFailure(Component.literal("§c[Protect] Очередь ещё не инициализирована."));
+            return 0;
+        }
+        SublevelTracker.flushAllPositionsOnShutdown(queue);
+        queue.flush(true);
         ctx.getSource().sendSuccess(() -> Component.literal("§6[Protect] §aОчередь успешно сброшена в SQLite."), false);
         return 1;
     }
 
     private static int executeLookup(CommandContext<CommandSourceStack> ctx, String rawParams) {
         CommandSourceStack src = ctx.getSource();
+        var db = CreateServerProtect.getDatabase();
+        if (db == null) {
+            src.sendFailure(Component.literal("§c[Protect] База данных ещё не инициализирована."));
+            return 0;
+        }
         String actor = null;
         Integer radius = null;
         Long sinceMillis = null;
@@ -183,24 +193,38 @@ public final class ProtectCommands {
 
         // Flush pending logs before querying asynchronously so UI isn't blocked on disk I/O
         CompletableFuture.runAsync(() -> {
-            CreateServerProtect.getQueue().flush(false);
+            var queue = CreateServerProtect.getQueue();
+            if (queue != null) {
+                queue.flush(false);
+            }
             List<BlockLogRecord> blocks = ("items".equals(finalType))
                     ? List.of()
-                    : CreateServerProtect.getDatabase().lookupBlocks(query);
+                    : db.lookupBlocks(query);
             List<ItemLogRecord> items = ("blocks".equals(finalType))
                     ? List.of()
-                    : CreateServerProtect.getDatabase().lookupItems(query);
+                    : db.lookupItems(query);
+            if ("fluids".equals(finalType)) {
+                blocks = blocks.stream()
+                        .filter(b -> b.action() == BlockAction.FLUID_PLACE || b.action() == BlockAction.FLUID_PICKUP)
+                        .toList();
+                items = items.stream()
+                        .filter(i -> i.action() == dev.fadem.createserverprotect.db.LogRecords.ItemAction.FLUID_FILL
+                                || i.action() == dev.fadem.createserverprotect.db.LogRecords.ItemAction.FLUID_DRAIN)
+                        .toList();
+            }
 
+            final List<BlockLogRecord> finalBlocks = blocks;
+            final List<ItemLogRecord> finalItems = items;
             src.getServer().execute(() -> {
                 src.sendSuccess(() -> Component.literal("§6[Protect] §eРезультаты поиска §7(стр. " + finalPage + ")"), false);
-                if (blocks.isEmpty() && items.isEmpty()) {
+                if (finalBlocks.isEmpty() && finalItems.isEmpty()) {
                     src.sendSuccess(() -> Component.literal("§7Ничего не найдено."), false);
                     return;
                 }
-                for (BlockLogRecord r : blocks) {
+                for (BlockLogRecord r : finalBlocks) {
                     src.sendSuccess(() -> ProtectionEvents.formatBlockRecord(r), false);
                 }
-                for (ItemLogRecord r : items) {
+                for (ItemLogRecord r : finalItems) {
                     src.sendSuccess(() -> ProtectionEvents.formatItemRecord(r), false);
                 }
 
@@ -213,7 +237,7 @@ public final class ProtectCommands {
                                     .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal("Страница " + (finalPage - 1))))));
                     hasNav = true;
                 }
-                if (blocks.size() == limit || items.size() == limit) {
+                if (finalBlocks.size() == limit || finalItems.size() == limit) {
                     String nextCmd = "/protect lookup " + (baseParams.isEmpty() ? "" : baseParams + " ") + "p:" + (finalPage + 1);
                     nav.append(Component.literal("§e[След. ▶]")
                             .withStyle(s -> s.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, nextCmd))
@@ -363,10 +387,18 @@ public final class ProtectCommands {
         final boolean finalPreview = preview;
         final String confirmParams = rawParams.replaceAll("(?i)\\b(preview|dryrun|dry-run)\\b", "").trim().replaceAll("\\s+", " ");
 
+        var db = CreateServerProtect.getDatabase();
+        if (db == null) {
+            src.sendFailure(Component.literal("§c[Protect] База данных ещё не инициализирована."));
+            return 0;
+        }
         CompletableFuture.runAsync(() -> {
-            CreateServerProtect.getQueue().flush(false);
+            var queue = CreateServerProtect.getQueue();
+            if (queue != null) {
+                queue.flush(false);
+            }
             if (finalPreview) {
-                int total = CreateServerProtect.getDatabase().countRollbackCandidates(
+                int total = db.countRollbackCandidates(
                         dim, center.getX(), center.getY(), center.getZ(), finalRadius, sinceMillis, finalActor);
                 int capped = Math.min(total, maxBlocks);
                 src.getServer().execute(() -> {

@@ -27,7 +27,9 @@ public final class LogRecords {
         FUNNEL_INSERT,
         CHUTE_TRANSFER,
         BELT_TRANSFER,
-        STOCK_REQUEST
+        STOCK_REQUEST,
+        FLUID_FILL,
+        FLUID_DRAIN
     }
 
     public record BlockLogRecord(

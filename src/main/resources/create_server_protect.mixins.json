@@ -6,6 +6,8 @@
   "plugin": "dev.fadem.createserverprotect.mixin.ProtectMixinPlugin",
   "mixins": [
     "HopperBlockEntityMixin",
+    "BucketItemMixin",
+    "FlowingFluidMixin",
     "CreateWrenchMixin",
     "PackageOrderRequestPacketMixin",
     "StockTickerMixin",

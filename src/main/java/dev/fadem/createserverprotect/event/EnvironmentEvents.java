@@ -2,6 +2,7 @@ package dev.fadem.createserverprotect.event;
 
 import dev.fadem.createserverprotect.CreateServerProtect;
 import dev.fadem.createserverprotect.config.ProtectConfig;
+import dev.fadem.createserverprotect.db.AsyncLogQueue;
 import dev.fadem.createserverprotect.db.BlockStateCodec;
 import dev.fadem.createserverprotect.db.LogRecords.BlockAction;
 import dev.fadem.createserverprotect.db.LogRecords.BlockLogRecord;
@@ -10,42 +11,64 @@ import dev.fadem.createserverprotect.db.LogRecords.ItemLogRecord;
 import dev.fadem.createserverprotect.integration.CreateItemTransportHook;
 import dev.fadem.createserverprotect.integration.SublevelTracker;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.BucketItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.material.Fluid;
-import net.minecraft.world.level.material.Fluids;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
-import net.minecraft.world.phys.Vec3;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.event.level.ExplosionEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.fluids.FluidStack;
+import net.neoforged.neoforge.fluids.capability.IFluidHandler;
+import org.jetbrains.annotations.Nullable;
 
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Queue;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
- * Logs environmental grief vectors: explosions (TNT, creepers, wither, projectiles)
- * and fluids (lava/water bucket placement and pickup, fluid-created blocks).
+ * Logs environmental grief vectors: explosions (TNT, creepers, wither, projectiles),
+ * fluid-created blocks (lava+water), and player fluid tank/basin/drain interactions.
+ * Bucket world placement/pickup and flowing fluid block destruction are handled by
+ * {@code BucketItemMixin} and {@code FlowingFluidMixin}.
  */
 public class EnvironmentEvents {
-    private static final Map<String, Long> RECENT_BUCKET_EVENTS = new ConcurrentHashMap<>();
-    private static final long BUCKET_DEDUP_WINDOW_MS = 150L;
+    private static final Queue<PendingFluidInteraction> PENDING_FLUID_INTERACTIONS = new ConcurrentLinkedQueue<>();
+
+    private record PendingFluidInteraction(
+            ServerLevel level,
+            BlockPos pos,
+            @Nullable Direction face,
+            UUID playerUuid,
+            String playerName,
+            @Nullable SublevelTracker.SublevelContext sublevelCtx,
+            Map<String, Integer> beforeFluids
+    ) {}
 
     @SubscribeEvent
     public void onExplosionDetonate(ExplosionEvent.Detonate event) {
         Level level = event.getLevel();
         if (level.isClientSide() || !ProtectConfig.LOG_EXPLOSIONS.get()) return;
+        AsyncLogQueue queue = CreateServerProtect.getQueue();
+        if (queue == null) return;
 
         Explosion explosion = event.getExplosion();
         LivingEntity indirect = explosion.getIndirectSourceEntity();
@@ -77,7 +100,7 @@ public class EnvironmentEvents {
             int wz = ctx != null ? ctx.worldZ() : pos.getZ();
             CreateItemTransportHook.clearBlockOwner(dim, wx, wy, wz, ctx);
 
-            CreateServerProtect.getQueue().enqueueBlock(new BlockLogRecord(
+            queue.enqueueBlock(new BlockLogRecord(
                     now, dim, wx, wy, wz,
                     ctx != null ? ctx.sublevelId() : null,
                     ctx != null ? ctx.localX() : null,
@@ -94,7 +117,7 @@ public class EnvironmentEvents {
                 ProtectionEvents.saveContainerSnapshot(level, pos, now, dim, wx, wy, wz, ctx);
                 Map<String, Integer> contents = ProtectionEvents.snapshotBlockInventory(level, pos);
                 for (Map.Entry<String, Integer> entry : contents.entrySet()) {
-                    CreateServerProtect.getQueue().enqueueItem(new ItemLogRecord(
+                    queue.enqueueItem(new ItemLogRecord(
                             now, dim, wx, wy, wz,
                             ctx != null ? ctx.sublevelId() : null,
                             ctx != null ? ctx.localX() : null,
@@ -115,10 +138,12 @@ public class EnvironmentEvents {
     public void onFluidPlaceBlock(BlockEvent.FluidPlaceBlockEvent event) {
         if (!(event.getLevel() instanceof Level level) || level.isClientSide()) return;
         if (!ProtectConfig.LOG_FLUIDS.get()) return;
+        AsyncLogQueue queue = CreateServerProtect.getQueue();
+        if (queue == null) return;
 
         BlockPos pos = event.getPos();
         SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, pos);
-        CreateServerProtect.getQueue().enqueueBlock(new BlockLogRecord(
+        queue.enqueueBlock(new BlockLogRecord(
                 System.currentTimeMillis(),
                 level.dimension().location().toString(),
                 ctx != null ? ctx.worldX() : pos.getX(),
@@ -137,95 +162,109 @@ public class EnvironmentEvents {
         ));
     }
 
-    @SubscribeEvent
-    public void onBucketUse(PlayerInteractEvent.RightClickBlock event) {
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onFluidTankInteract(PlayerInteractEvent.RightClickBlock event) {
         Level level = event.getLevel();
-        if (level.isClientSide() || !ProtectConfig.LOG_FLUIDS.get()) return;
-        Player player = event.getEntity();
-        if (ProtectionEvents.isInspecting(player.getUUID())) return;
+        if (!(level instanceof ServerLevel serverLevel) || !(event.getEntity() instanceof ServerPlayer player)) return;
+        if (event.getHand() != InteractionHand.MAIN_HAND) return;
+        if (!ProtectConfig.LOG_FLUIDS.get() || ProtectionEvents.isInspecting(player.getUUID())) return;
+
         ItemStack stack = event.getItemStack();
-        if (!(stack.getItem() instanceof BucketItem bucket)) return;
-        BlockPos clickedPos = event.getPos();
-        BlockState clickedState = level.getBlockState(clickedPos);
-        BlockPos placePos = clickedState.canBeReplaced() || event.getFace() == null
-                ? clickedPos : clickedPos.relative(event.getFace());
-        handleBucketInteraction(level, player, stack, bucket, clickedPos, placePos);
+        if (!isPotentialFluidContainer(stack)) return;
+
+        BlockPos pos = event.getPos();
+        Direction face = event.getFace();
+        IFluidHandler handler = resolveFluidHandler(serverLevel, pos, face);
+        if (handler == null) return;
+
+        Map<String, Integer> before = snapshotFluidHandler(handler);
+        SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(serverLevel, pos);
+        PENDING_FLUID_INTERACTIONS.add(new PendingFluidInteraction(
+                serverLevel,
+                pos.immutable(),
+                face,
+                player.getUUID(),
+                player.getName().getString(),
+                ctx,
+                before
+        ));
     }
 
     @SubscribeEvent
-    public void onBucketRightClickItem(PlayerInteractEvent.RightClickItem event) {
-        Level level = event.getLevel();
-        if (level.isClientSide() || !ProtectConfig.LOG_FLUIDS.get()) return;
-        Player player = event.getEntity();
-        if (ProtectionEvents.isInspecting(player.getUUID())) return;
-        ItemStack stack = event.getItemStack();
-        if (!(stack.getItem() instanceof BucketItem bucket)) return;
-        Vec3 eyePos = player.getEyePosition();
-        Vec3 endPos = eyePos.add(player.getViewVector(1.0F).scale(player.blockInteractionRange()));
-        ClipContext.Fluid mode = stack.is(Items.BUCKET) ? ClipContext.Fluid.SOURCE_ONLY : ClipContext.Fluid.NONE;
-        BlockHitResult hit = level.clip(new ClipContext(eyePos, endPos, ClipContext.Block.OUTLINE, mode, player));
-        if (hit.getType() != HitResult.Type.BLOCK) return;
-        BlockPos clickedPos = hit.getBlockPos();
-        BlockState clickedState = level.getBlockState(clickedPos);
-        BlockPos placePos = clickedState.canBeReplaced() ? clickedPos : clickedPos.relative(hit.getDirection());
-        handleBucketInteraction(level, player, stack, bucket, clickedPos, placePos);
-    }
-
-    private static void handleBucketInteraction(
-            Level level, Player player, ItemStack stack, BucketItem bucket, BlockPos clickedPos, BlockPos targetPos
-    ) {
-        String dim = level.dimension().location().toString();
+    public void onServerTickPost(ServerTickEvent.Post event) {
+        if (PENDING_FLUID_INTERACTIONS.isEmpty()) return;
+        AsyncLogQueue queue = CreateServerProtect.getQueue();
+        if (queue == null) {
+            PENDING_FLUID_INTERACTIONS.clear();
+            return;
+        }
         long now = System.currentTimeMillis();
-        if (stack.is(Items.BUCKET)) {
-            Fluid fluid = level.getBlockState(clickedPos).getFluidState().getType();
-            BlockPos pickupPos = clickedPos;
-            if (fluid == Fluids.EMPTY) {
-                fluid = level.getBlockState(targetPos).getFluidState().getType();
-                pickupPos = targetPos;
-            }
-            if (fluid != Fluids.EMPTY && allowBucketLog(dim, player, pickupPos, BlockAction.FLUID_PICKUP, now)) {
-                SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, pickupPos);
-                CreateServerProtect.getQueue().enqueueBlock(new BlockLogRecord(
-                        now, dim,
-                        ctx != null ? ctx.worldX() : pickupPos.getX(),
-                        ctx != null ? ctx.worldY() : pickupPos.getY(),
-                        ctx != null ? ctx.worldZ() : pickupPos.getZ(),
+        PendingFluidInteraction pending;
+        while ((pending = PENDING_FLUID_INTERACTIONS.poll()) != null) {
+            IFluidHandler handler = resolveFluidHandler(pending.level(), pending.pos(), pending.face());
+            if (handler == null) continue;
+
+            Map<String, Integer> after = snapshotFluidHandler(handler);
+            Set<String> allFluids = new HashSet<>(pending.beforeFluids().keySet());
+            allFluids.addAll(after.keySet());
+
+            SublevelTracker.SublevelContext ctx = pending.sublevelCtx() != null
+                    ? pending.sublevelCtx()
+                    : SublevelTracker.resolveSublevelContext(pending.level(), pending.pos());
+            String dim = pending.level().dimension().location().toString();
+            int wx = ctx != null ? ctx.worldX() : pending.pos().getX();
+            int wy = ctx != null ? ctx.worldY() : pending.pos().getY();
+            int wz = ctx != null ? ctx.worldZ() : pending.pos().getZ();
+
+            for (String fluidId : allFluids) {
+                int oldMb = pending.beforeFluids().getOrDefault(fluidId, 0);
+                int newMb = after.getOrDefault(fluidId, 0);
+                int diff = newMb - oldMb;
+                if (diff == 0) continue;
+
+                ItemAction action = diff > 0 ? ItemAction.FLUID_FILL : ItemAction.FLUID_DRAIN;
+                queue.enqueueItem(new ItemLogRecord(
+                        now, dim, wx, wy, wz,
                         ctx != null ? ctx.sublevelId() : null,
                         ctx != null ? ctx.localX() : null,
                         ctx != null ? ctx.localY() : null,
                         ctx != null ? ctx.localZ() : null,
-                        player.getUUID().toString(), player.getName().getString(),
-                        BlockAction.FLUID_PICKUP,
-                        BuiltInRegistries.FLUID.getKey(fluid).toString(), "minecraft:air", false
+                        pending.playerUuid().toString(),
+                        pending.playerName(),
+                        action,
+                        fluidId,
+                        Math.abs(diff),
+                        "fluid_mb"
                 ));
             }
-        } else if (bucket.content != Fluids.EMPTY && allowBucketLog(dim, player, targetPos, BlockAction.FLUID_PLACE, now)) {
-            SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, targetPos);
-            BlockState oldState = level.getBlockState(targetPos);
-            CreateServerProtect.getQueue().enqueueBlock(new BlockLogRecord(
-                    now, dim,
-                    ctx != null ? ctx.worldX() : targetPos.getX(),
-                    ctx != null ? ctx.worldY() : targetPos.getY(),
-                    ctx != null ? ctx.worldZ() : targetPos.getZ(),
-                    ctx != null ? ctx.sublevelId() : null,
-                    ctx != null ? ctx.localX() : null,
-                    ctx != null ? ctx.localY() : null,
-                    ctx != null ? ctx.localZ() : null,
-                    player.getUUID().toString(), player.getName().getString(),
-                    BlockAction.FLUID_PLACE,
-                    BlockStateCodec.serialize(oldState),
-                    BuiltInRegistries.FLUID.getKey(bucket.content).toString(), false
-            ));
         }
     }
 
-    private static boolean allowBucketLog(String dim, Player player, BlockPos pos, BlockAction action, long now) {
-        String key = dim + "|" + player.getUUID() + "|" + action.name() + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ();
-        Long prev = RECENT_BUCKET_EVENTS.put(key, now);
-        if (RECENT_BUCKET_EVENTS.size() > 256) {
-            long cutoff = now - BUCKET_DEDUP_WINDOW_MS * 4;
-            RECENT_BUCKET_EVENTS.entrySet().removeIf(e -> e.getValue() < cutoff);
+    private static boolean isPotentialFluidContainer(ItemStack stack) {
+        if (stack.isEmpty()) return false;
+        if (stack.getItem() instanceof BucketItem) return true;
+        if (stack.is(Items.GLASS_BOTTLE) || stack.is(Items.POTION)) return true;
+        return stack.getCapability(Capabilities.FluidHandler.ITEM) != null;
+    }
+
+    private static @Nullable IFluidHandler resolveFluidHandler(Level level, BlockPos pos, @Nullable Direction face) {
+        IFluidHandler handler = face != null ? level.getCapability(Capabilities.FluidHandler.BLOCK, pos, face) : null;
+        if (handler == null) {
+            handler = level.getCapability(Capabilities.FluidHandler.BLOCK, pos, null);
         }
-        return prev == null || (now - prev) > BUCKET_DEDUP_WINDOW_MS;
+        return handler;
+    }
+
+    private static Map<String, Integer> snapshotFluidHandler(IFluidHandler handler) {
+        Map<String, Integer> map = new HashMap<>();
+        int tanks = handler.getTanks();
+        for (int i = 0; i < tanks; i++) {
+            FluidStack fluid = handler.getFluidInTank(i);
+            if (!fluid.isEmpty()) {
+                String id = BuiltInRegistries.FLUID.getKey(fluid.getFluid()).toString();
+                map.merge(id, fluid.getAmount(), Integer::sum);
+            }
+        }
+        return map;
     }
 }

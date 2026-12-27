@@ -113,17 +113,24 @@ public final class CreateMechanismHook {
     ) {
         if (!ProtectConfig.LOG_CREATE_CONTRAPTIONS.get()) return;
         SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, pos);
+        String dim = level.dimension().location().toString();
+        int wx = ctx != null ? ctx.worldX() : pos.getX();
+        int wy = ctx != null ? ctx.worldY() : pos.getY();
+        int wz = ctx != null ? ctx.worldZ() : pos.getZ();
         String actorUuid = ownerUuid != null && !ownerUuid.isBlank() ? ownerUuid : "contraption:" + mechanismName;
         String actorName = ownerName != null && !ownerName.isBlank()
                 ? ownerName + " (" + mechanismName + ")"
                 : "Create:" + mechanismName;
 
+        if (isBreak) {
+            CreateItemTransportHook.clearBlockOwner(dim, wx, wy, wz, ctx);
+        } else if (ownerUuid != null && !ownerUuid.isBlank()) {
+            CreateItemTransportHook.recordBlockPlaced(dim, wx, wy, wz, ctx, actorUuid, actorName);
+        }
+
         queue.enqueueBlock(new BlockLogRecord(
                 System.currentTimeMillis(),
-                level.dimension().location().toString(),
-                ctx != null ? ctx.worldX() : pos.getX(),
-                ctx != null ? ctx.worldY() : pos.getY(),
-                ctx != null ? ctx.worldZ() : pos.getZ(),
+                dim, wx, wy, wz,
                 ctx != null ? ctx.sublevelId() : null,
                 ctx != null ? ctx.localX() : null,
                 ctx != null ? ctx.localY() : null,

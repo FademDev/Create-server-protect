@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class ProtectionEvents {
@@ -88,18 +89,26 @@ public class ProtectionEvents {
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public void onBlockBreakInspect(BlockEvent.BreakEvent event) {
+        if (!(event.getLevel() instanceof Level level) || level.isClientSide()) return;
+        if (event.getPlayer() instanceof ServerPlayer serverPlayer && INSPECT_MODE.contains(serverPlayer.getUUID())) {
+            event.setCanceled(true);
+            sendInspectReport(serverPlayer, level, event.getPos(), 1);
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
     public void onBlockBreak(BlockEvent.BreakEvent event) {
         if (!(event.getLevel() instanceof Level level) || level.isClientSide()) return;
         Player player = event.getPlayer();
         BlockPos pos = event.getPos();
 
         if (player instanceof ServerPlayer serverPlayer && INSPECT_MODE.contains(serverPlayer.getUUID())) {
-            event.setCanceled(true);
-            sendInspectReport(serverPlayer, level, pos, 1);
             return;
         }
-
         if (!ProtectConfig.LOG_BLOCKS.get() && !ProtectConfig.LOG_CONTAINER_BREAK_DROPS.get()) return;
+        var queue = CreateServerProtect.getQueue();
+        if (queue == null) return;
 
         SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, pos);
         String dim = level.dimension().location().toString();
@@ -113,7 +122,7 @@ public class ProtectionEvents {
         if (ProtectConfig.LOG_BLOCKS.get()) {
             CreateItemTransportHook.clearBlockOwner(dim, wx, wy, wz, ctx);
             BlockState oldState = event.getState();
-            CreateServerProtect.getQueue().enqueueBlock(new BlockLogRecord(
+            queue.enqueueBlock(new BlockLogRecord(
                     now, dim, wx, wy, wz,
                     ctx != null ? ctx.sublevelId() : null,
                     ctx != null ? ctx.localX() : null,
@@ -132,7 +141,7 @@ public class ProtectionEvents {
             saveContainerSnapshot(level, pos, now, dim, wx, wy, wz, ctx);
             Map<String, Integer> counts = snapshotBlockInventory(level, pos);
             for (Map.Entry<String, Integer> entry : counts.entrySet()) {
-                CreateServerProtect.getQueue().enqueueItem(new ItemLogRecord(
+                queue.enqueueItem(new ItemLogRecord(
                         now, dim, wx, wy, wz,
                         ctx != null ? ctx.sublevelId() : null,
                         ctx != null ? ctx.localX() : null,
@@ -148,10 +157,12 @@ public class ProtectionEvents {
         }
     }
 
-    @SubscribeEvent
+    @SubscribeEvent(priority = EventPriority.LOWEST)
     public void onBlockPlace(BlockEvent.EntityPlaceEvent event) {
         if (!(event.getLevel() instanceof Level level) || level.isClientSide()) return;
         if (!ProtectConfig.LOG_BLOCKS.get()) return;
+        var queue = CreateServerProtect.getQueue();
+        if (queue == null) return;
 
         BlockPos pos = event.getPos();
         if (CreateMechanismHook.shouldSuppressPlaceForWrench(level, pos, event.getBlockSnapshot().getState(), event.getPlacedBlock())) {
@@ -167,7 +178,7 @@ public class ProtectionEvents {
         int wy = ctx != null ? ctx.worldY() : pos.getY();
         int wz = ctx != null ? ctx.worldZ() : pos.getZ();
         CreateItemTransportHook.recordBlockPlaced(dim, wx, wy, wz, ctx, actorUuid, actorName);
-        CreateServerProtect.getQueue().enqueueBlock(new BlockLogRecord(
+        queue.enqueueBlock(new BlockLogRecord(
                 System.currentTimeMillis(),
                 dim, wx, wy, wz,
                 ctx != null ? ctx.sublevelId() : null,
@@ -184,23 +195,30 @@ public class ProtectionEvents {
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
-    public void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
+    public void onRightClickBlockInspect(PlayerInteractEvent.RightClickBlock event) {
         Level level = event.getLevel();
         if (level.isClientSide() || !(event.getEntity() instanceof ServerPlayer player)) return;
-
-        BlockPos pos = event.getPos();
         if (INSPECT_MODE.contains(player.getUUID())) {
             event.setCanceled(true);
             if (event.getHand() == InteractionHand.MAIN_HAND) {
-                sendInspectReport(player, level, pos, 1);
+                sendInspectReport(player, level, event.getPos(), 1);
             }
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
+        Level level = event.getLevel();
+        if (level.isClientSide() || !(event.getEntity() instanceof ServerPlayer player)) return;
+        if (INSPECT_MODE.contains(player.getUUID())) return;
+        if (event.getHand() != InteractionHand.MAIN_HAND) return;
+
+        // Avoid recording stale container snapshots when shift-right-clicking to place a block on a container
+        if (player.isSecondaryUseActive() && (!player.getMainHandItem().isEmpty() || !player.getOffhandItem().isEmpty())) {
             return;
         }
 
-        if (event.getHand() != InteractionHand.MAIN_HAND) {
-            return;
-        }
-
+        BlockPos pos = event.getPos();
         if (ProtectConfig.LOG_CONTAINERS.get()) {
             Map<String, Integer> snapshot = snapshotBlockInventory(level, pos);
             if (!snapshot.isEmpty() || level.getBlockEntity(pos) instanceof Container
@@ -225,6 +243,10 @@ public class ProtectionEvents {
         if (before == null) return;
 
         Level level = player.level();
+        if (!before.dimension().equals(level.dimension().location().toString())) return;
+        var queue = CreateServerProtect.getQueue();
+        if (queue == null) return;
+
         Map<String, Integer> after = snapshotBlockInventory(level, before.pos());
         SublevelTracker.SublevelContext ctx = before.sublevelCtx() != null
                 ? before.sublevelCtx()
@@ -245,7 +267,7 @@ public class ProtectionEvents {
             if (diff == 0) continue;
 
             ItemAction action = diff > 0 ? ItemAction.PUT : ItemAction.TAKE;
-            CreateServerProtect.getQueue().enqueueItem(new ItemLogRecord(
+            queue.enqueueItem(new ItemLogRecord(
                     now, before.dimension(),
                     wx, wy, wz,
                     ctx != null ? ctx.sublevelId() : null,
@@ -263,6 +285,11 @@ public class ProtectionEvents {
     }
 
     public static void sendInspectReport(ServerPlayer player, Level level, BlockPos pos, int page) {
+        var db = CreateServerProtect.getDatabase();
+        if (db == null) {
+            player.sendSystemMessage(Component.literal("§c[Protect] База данных ещё не инициализирована."));
+            return;
+        }
         SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, pos);
         int queryX = ctx != null ? ctx.worldX() : pos.getX();
         int queryY = ctx != null ? ctx.worldY() : pos.getY();
@@ -272,47 +299,59 @@ public class ProtectionEvents {
         int limit = ProtectConfig.DEFAULT_LOOKUP_LIMIT.get();
         int offset = Math.max(0, page - 1) * limit;
 
-        List<BlockLogRecord> blocks;
-        List<ItemLogRecord> items;
-        if (ctx != null) {
-            blocks = CreateServerProtect.getDatabase().queryBlocksInSublevel(
-                    ctx.sublevelId(), ctx.localX(), ctx.localY(), ctx.localZ(), limit, offset);
-            items = CreateServerProtect.getDatabase().queryItemsInSublevel(
-                    ctx.sublevelId(), ctx.localX(), ctx.localY(), ctx.localZ(), limit, offset);
-        } else {
-            blocks = CreateServerProtect.getDatabase().queryBlocksAt(dim, queryX, queryY, queryZ, limit, offset);
-            items = CreateServerProtect.getDatabase().queryItemsAt(dim, queryX, queryY, queryZ, limit, offset);
-        }
+        CompletableFuture.runAsync(() -> {
+            var queue = CreateServerProtect.getQueue();
+            if (queue != null) {
+                queue.flush(false);
+            }
+            List<BlockLogRecord> blocks;
+            List<ItemLogRecord> items;
+            if (ctx != null) {
+                blocks = db.queryBlocksInSublevel(
+                        ctx.sublevelId(), ctx.localX(), ctx.localY(), ctx.localZ(), limit, offset);
+                items = db.queryItemsInSublevel(
+                        ctx.sublevelId(), ctx.localX(), ctx.localY(), ctx.localZ(), limit, offset);
+            } else {
+                blocks = db.queryBlocksAt(dim, queryX, queryY, queryZ, limit, offset);
+                items = db.queryItemsAt(dim, queryX, queryY, queryZ, limit, offset);
+            }
 
-        String header = "§6[Protect] §eИстория блока §f" + queryX + " " + queryY + " " + queryZ + " §7(стр. " + page + ")";
-        if (ctx != null) {
-            header += " §b[sub:" + ctx.sublevelId() + " local:" + ctx.localX() + "," + ctx.localY() + "," + ctx.localZ() + "]";
-        }
-        player.sendSystemMessage(Component.literal(header));
+            player.getServer().execute(() -> {
+                String header = "§6[Protect] §eИстория блока §f" + queryX + " " + queryY + " " + queryZ + " §7(стр. " + page + ")";
+                if (ctx != null) {
+                    header += " §b[sub:" + ctx.sublevelId() + " local:" + ctx.localX() + "," + ctx.localY() + "," + ctx.localZ() + "]";
+                }
+                player.sendSystemMessage(Component.literal(header));
 
-        if (blocks.isEmpty() && items.isEmpty()) {
-            player.sendSystemMessage(Component.literal("§7Записей не найдено."));
-            return;
-        }
-        for (BlockLogRecord r : blocks) {
-            player.sendSystemMessage(formatBlockRecord(r));
-        }
-        for (ItemLogRecord r : items) {
-            player.sendSystemMessage(formatItemRecord(r));
-        }
-        if (blocks.size() == limit || items.size() == limit) {
-            MutableComponent nav = Component.literal("§e[След. стр. ▶]")
-                    .withStyle(style -> style
-                            .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND,
-                                    "/protect inspectpos " + queryX + " " + queryY + " " + queryZ + " " + (page + 1)))
-                            .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
-                                    Component.literal("Открыть страницу " + (page + 1)))));
-            player.sendSystemMessage(nav);
-        }
+                if (blocks.isEmpty() && items.isEmpty()) {
+                    player.sendSystemMessage(Component.literal("§7Записей не найдено."));
+                    return;
+                }
+                for (BlockLogRecord r : blocks) {
+                    player.sendSystemMessage(formatBlockRecord(r));
+                }
+                for (ItemLogRecord r : items) {
+                    player.sendSystemMessage(formatItemRecord(r));
+                }
+                if (blocks.size() == limit || items.size() == limit) {
+                    MutableComponent nav = Component.literal("§e[След. стр. ▶]")
+                            .withStyle(style -> style
+                                    .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND,
+                                            "/protect inspectpos " + queryX + " " + queryY + " " + queryZ + " " + (page + 1)))
+                                    .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                                            Component.literal("Открыть страницу " + (page + 1)))));
+                    player.sendSystemMessage(nav);
+                }
+            });
+        });
     }
 
     public static MutableComponent formatBlockRecord(BlockLogRecord r) {
-        String stateName = r.action() == BlockAction.BREAK || r.action() == BlockAction.EXPLODE || r.action() == BlockAction.WRENCH_REMOVE || r.action() == BlockAction.CONTRAPTION_BREAK
+        String stateName = r.action() == BlockAction.BREAK
+                || r.action() == BlockAction.EXPLODE
+                || r.action() == BlockAction.WRENCH_REMOVE
+                || r.action() == BlockAction.CONTRAPTION_BREAK
+                || r.action() == BlockAction.FLUID_PICKUP
                 ? BlockStateCodec.shortName(r.oldBlockState())
                 : BlockStateCodec.shortName(r.newBlockState() != null ? r.newBlockState() : r.oldBlockState());
         String sub = r.sublevelId() != null ? " §b[sub:" + r.sublevelId() + "]" : "";
@@ -334,10 +373,14 @@ public class ProtectionEvents {
 
     public static MutableComponent formatItemRecord(ItemLogRecord r) {
         String sub = r.sublevelId() != null ? " §b[sub:" + r.sublevelId() + "]" : "";
-        String extra = r.extraData() != null && !r.extraData().isBlank() ? " §8[" + r.extraData() + "]" : "";
+        boolean isFluid = r.action() == ItemAction.FLUID_FILL || r.action() == ItemAction.FLUID_DRAIN
+                || "fluid_mb".equals(r.extraData());
+        String amountStr = isFluid ? "§e" + r.count() + " mB" : "§ex" + r.count();
+        String extra = r.extraData() != null && !r.extraData().isBlank() && !"fluid_mb".equals(r.extraData())
+                ? " §8[" + r.extraData() + "]" : "";
         MutableComponent line = Component.literal(
                 "§7" + TIME_FMT.format(new Date(r.timestamp())) + " §f" + r.actorName()
-                        + " §a" + r.action() + " §f" + r.itemId() + " §ex" + r.count()
+                        + " §a" + r.action() + " §f" + r.itemId() + " " + amountStr
                         + " §8(" + r.worldX() + "," + r.worldY() + "," + r.worldZ() + ")" + sub + extra
         );
         if (r.sublevelId() != null) {
@@ -359,6 +402,8 @@ public class ProtectionEvents {
             int worldZ,
             @org.jetbrains.annotations.Nullable SublevelTracker.SublevelContext ctx
     ) {
+        var queue = CreateServerProtect.getQueue();
+        if (queue == null) return;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return;
         boolean isContainer = (be instanceof Container)
@@ -371,7 +416,7 @@ public class ProtectionEvents {
         try {
             CompoundTag nbt = be.saveWithoutMetadata(level.registryAccess());
             if (nbt != null && !nbt.isEmpty()) {
-                CreateServerProtect.getQueue().enqueueContainerSnapshot(new ContainerSnapshotRecord(
+                queue.enqueueContainerSnapshot(new ContainerSnapshotRecord(
                         timestamp,
                         dimension,
                         worldX, worldY, worldZ,

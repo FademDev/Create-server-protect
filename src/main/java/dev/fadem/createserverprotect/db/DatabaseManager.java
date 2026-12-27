@@ -622,7 +622,7 @@ public class DatabaseManager implements AutoCloseable {
         long maxTs = targetTimestamp + 2000L;
         String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, block_entity_nbt, restored "
                 + "FROM " + prefix + "container_snapshots "
-                + "WHERE dimension = ? AND world_x = ? AND world_y = ? AND world_z = ? "
+                + "WHERE dimension = ? AND sublevel_id IS NULL AND world_x = ? AND world_y = ? AND world_z = ? "
                 + "AND restored = 0 AND ts BETWEEN ? AND ? "
                 + "ORDER BY ABS(ts - ?) ASC, id DESC LIMIT 1";
         try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -676,7 +676,7 @@ public class DatabaseManager implements AutoCloseable {
         long maxTs = targetTimestamp + 2000L;
         String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, item_id, item_count, extra_data "
                 + "FROM " + prefix + "items "
-                + "WHERE dimension = ? AND world_x = ? AND world_y = ? AND world_z = ? "
+                + "WHERE dimension = ? AND sublevel_id IS NULL AND world_x = ? AND world_y = ? AND world_z = ? "
                 + "AND action = 'DROP_ON_BREAK' AND ts BETWEEN ? AND ? "
                 + "ORDER BY id ASC";
         List<ItemLogRecord> out = new ArrayList<>();
@@ -702,7 +702,7 @@ public class DatabaseManager implements AutoCloseable {
 
     public Optional<OwnerInfo> findLastBlockPlacer(String dimension, int x, int y, int z) {
         String sql = "SELECT actor_uuid, actor_name, action FROM " + prefix + "blocks "
-                + "WHERE dimension = ? AND world_x = ? AND world_y = ? AND world_z = ? "
+                + "WHERE dimension = ? AND sublevel_id IS NULL AND world_x = ? AND world_y = ? AND world_z = ? "
                 + "AND action IN ('PLACE', 'BREAK', 'EXPLODE', 'WRENCH_REMOVE', 'CONTRAPTION_BREAK', 'CONTRAPTION_PLACE') "
                 + "ORDER BY ts DESC, id DESC LIMIT 1";
         try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {

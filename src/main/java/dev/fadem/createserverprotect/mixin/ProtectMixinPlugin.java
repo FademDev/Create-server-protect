@@ -23,7 +23,9 @@ public class ProtectMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        if (mixinClassName.endsWith(".HopperBlockEntityMixin")) {
+        if (mixinClassName.endsWith(".HopperBlockEntityMixin")
+                || mixinClassName.endsWith(".BucketItemMixin")
+                || mixinClassName.endsWith(".FlowingFluidMixin")) {
             return true;
         }
         if (mixinClassName.endsWith(".CreateWrenchMixin")) {
