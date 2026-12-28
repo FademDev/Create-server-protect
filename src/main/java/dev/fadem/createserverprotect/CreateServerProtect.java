@@ -4,6 +4,7 @@ import dev.fadem.createserverprotect.command.ProtectCommands;
 import dev.fadem.createserverprotect.config.ProtectConfig;
 import dev.fadem.createserverprotect.db.AsyncLogQueue;
 import dev.fadem.createserverprotect.db.DatabaseManager;
+import dev.fadem.createserverprotect.event.EntityEvents;
 import dev.fadem.createserverprotect.event.EnvironmentEvents;
 import dev.fadem.createserverprotect.event.ProtectionEvents;
 import dev.fadem.createserverprotect.integration.SublevelTracker;
@@ -34,6 +35,7 @@ public class CreateServerProtect {
 
         NeoForge.EVENT_BUS.register(new ProtectionEvents());
         NeoForge.EVENT_BUS.register(new EnvironmentEvents());
+        NeoForge.EVENT_BUS.register(new EntityEvents());
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
         NeoForge.EVENT_BUS.addListener(this::onServerStarting);
         NeoForge.EVENT_BUS.addListener(this::onServerStopping);

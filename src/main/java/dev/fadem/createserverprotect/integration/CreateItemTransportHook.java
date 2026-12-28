@@ -48,6 +48,28 @@ public final class CreateItemTransportHook {
         OWNER_CACHE.put(cacheKey(dimension, worldX, worldY, worldZ, ctx), NO_OWNER);
     }
 
+    public static void moveBlockOwner(
+            String dimension,
+            BlockPos from,
+            BlockPos to,
+            @Nullable SublevelTracker.SublevelContext fromCtx,
+            @Nullable SublevelTracker.SublevelContext toCtx
+    ) {
+        int fx = fromCtx != null ? fromCtx.worldX() : from.getX();
+        int fy = fromCtx != null ? fromCtx.worldY() : from.getY();
+        int fz = fromCtx != null ? fromCtx.worldZ() : from.getZ();
+        int tx = toCtx != null ? toCtx.worldX() : to.getX();
+        int ty = toCtx != null ? toCtx.worldY() : to.getY();
+        int tz = toCtx != null ? toCtx.worldZ() : to.getZ();
+
+        CachedOwner owner = resolveOwner(dimension, from, fromCtx);
+        OWNER_CACHE.put(cacheKey(dimension, fx, fy, fz, fromCtx), NO_OWNER);
+        if (owner.isPresent()) {
+            if (OWNER_CACHE.size() > MAX_OWNER_CACHE_SIZE) OWNER_CACHE.clear();
+            OWNER_CACHE.put(cacheKey(dimension, tx, ty, tz, toCtx), owner);
+        }
+    }
+
     public static void recordTransfer(
             AsyncLogQueue queue, Level level, BlockPos pos,
             ItemAction action, String sourceLabel, ItemStack stack, @Nullable String extraData

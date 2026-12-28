@@ -14,7 +14,14 @@ public final class LogRecords {
         WRENCH_REMOVE,
         WRENCH_ROTATE,
         CONTRAPTION_BREAK,
-        CONTRAPTION_PLACE
+        CONTRAPTION_PLACE,
+        PISTON_MOVE,
+        INTERACT,
+        FIRE_BURN,
+        SIGN_EDIT,
+        ENTITY_PLACE,
+        ENTITY_BREAK,
+        ENTITY_KILL
     }
 
     public enum ItemAction {
@@ -48,8 +55,34 @@ public final class LogRecords {
             BlockAction action,
             @Nullable String oldBlockState,
             @Nullable String newBlockState,
-            boolean rolledBack
+            boolean rolledBack,
+            @Nullable String targetUuid,
+            @Nullable String targetName
     ) {
+        public BlockLogRecord(
+                long id,
+                long timestamp,
+                String dimension,
+                int worldX,
+                int worldY,
+                int worldZ,
+                @Nullable String sublevelId,
+                @Nullable Integer localX,
+                @Nullable Integer localY,
+                @Nullable Integer localZ,
+                String actorUuid,
+                String actorName,
+                BlockAction action,
+                @Nullable String oldBlockState,
+                @Nullable String newBlockState,
+                boolean rolledBack
+        ) {
+            this(id, timestamp, dimension, worldX, worldY, worldZ,
+                    sublevelId, localX, localY, localZ,
+                    actorUuid, actorName, action, oldBlockState, newBlockState, rolledBack,
+                    null, null);
+        }
+
         public BlockLogRecord(
                 long timestamp,
                 String dimension,
@@ -69,7 +102,33 @@ public final class LogRecords {
         ) {
             this(0L, timestamp, dimension, worldX, worldY, worldZ,
                     sublevelId, localX, localY, localZ,
-                    actorUuid, actorName, action, oldBlockState, newBlockState, rolledBack);
+                    actorUuid, actorName, action, oldBlockState, newBlockState, rolledBack,
+                    null, null);
+        }
+
+        public BlockLogRecord(
+                long timestamp,
+                String dimension,
+                int worldX,
+                int worldY,
+                int worldZ,
+                @Nullable String sublevelId,
+                @Nullable Integer localX,
+                @Nullable Integer localY,
+                @Nullable Integer localZ,
+                String actorUuid,
+                String actorName,
+                BlockAction action,
+                @Nullable String oldBlockState,
+                @Nullable String newBlockState,
+                boolean rolledBack,
+                @Nullable String targetUuid,
+                @Nullable String targetName
+        ) {
+            this(0L, timestamp, dimension, worldX, worldY, worldZ,
+                    sublevelId, localX, localY, localZ,
+                    actorUuid, actorName, action, oldBlockState, newBlockState, rolledBack,
+                    targetUuid, targetName);
         }
     }
 

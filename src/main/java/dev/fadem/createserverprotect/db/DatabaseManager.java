@@ -86,7 +86,9 @@ public class DatabaseManager implements AutoCloseable {
                 + "action TEXT NOT NULL, "
                 + "old_state TEXT NULL, "
                 + "new_state TEXT NULL, "
-                + "rolled_back INTEGER NOT NULL DEFAULT 0"
+                + "rolled_back INTEGER NOT NULL DEFAULT 0, "
+                + "target_uuid TEXT NULL, "
+                + "target_name TEXT NULL"
                 + ");";
 
         String itemsSql = "CREATE TABLE IF NOT EXISTS " + prefix + "items ("
@@ -150,6 +152,8 @@ public class DatabaseManager implements AutoCloseable {
                 st.execute(containerSnapshotsSql);
 
                 // Forward-compatible column migrations for existing DB files
+                addColumnQuietly(st, prefix + "blocks", "target_uuid TEXT NULL");
+                addColumnQuietly(st, prefix + "blocks", "target_name TEXT NULL");
                 addColumnQuietly(st, prefix + "sublevels", "disassembled_by_uuid TEXT NULL");
                 addColumnQuietly(st, prefix + "sublevels", "disassembled_by_name TEXT NULL");
                 addColumnQuietly(st, prefix + "sublevels", "disassembled_at INTEGER NULL");
@@ -211,8 +215,8 @@ public class DatabaseManager implements AutoCloseable {
     public void insertBlocksBatch(List<BlockLogRecord> records) {
         if (records.isEmpty()) return;
         String sql = "INSERT INTO " + prefix + "blocks "
-                + "(ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                + "(ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back, target_uuid, target_name) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         synchronized (writeLock) {
             try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
                 conn.setAutoCommit(false);
@@ -232,6 +236,8 @@ public class DatabaseManager implements AutoCloseable {
                     setNullableString(ps, 13, r.oldBlockState());
                     setNullableString(ps, 14, r.newBlockState());
                     ps.setInt(15, r.rolledBack() ? 1 : 0);
+                    setNullableString(ps, 16, r.targetUuid());
+                    setNullableString(ps, 17, r.targetName());
                     ps.addBatch();
                 }
                 ps.executeBatch();
@@ -319,7 +325,7 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     public List<BlockLogRecord> queryBlocksAt(String dimension, int x, int y, int z, int limit, int offset) {
-        String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back "
+        String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back, target_uuid, target_name "
                 + "FROM " + prefix + "blocks WHERE dimension = ? AND world_x = ? AND world_y = ? AND world_z = ? "
                 + "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?";
         List<BlockLogRecord> out = new ArrayList<>();
@@ -342,7 +348,7 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     public List<BlockLogRecord> queryBlocksInSublevel(String sublevelId, int localX, int localY, int localZ, int limit, int offset) {
-        String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back "
+        String sql = "SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back, target_uuid, target_name "
                 + "FROM " + prefix + "blocks WHERE sublevel_id = ? AND local_x = ? AND local_y = ? AND local_z = ? "
                 + "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?";
         List<BlockLogRecord> out = new ArrayList<>();
@@ -411,7 +417,7 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     public List<BlockLogRecord> lookupBlocks(LookupQuery q) {
-        StringBuilder sql = new StringBuilder("SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back ")
+        StringBuilder sql = new StringBuilder("SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back, target_uuid, target_name ")
                 .append("FROM ").append(prefix).append("blocks WHERE 1=1 ");
         List<Object> params = new ArrayList<>();
         appendCommonFilters(sql, params, q, false);
@@ -510,10 +516,10 @@ public class DatabaseManager implements AutoCloseable {
             @Nullable String actorName,
             int limit
     ) {
-        StringBuilder sql = new StringBuilder("SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back ")
+        StringBuilder sql = new StringBuilder("SELECT id, ts, dimension, world_x, world_y, world_z, sublevel_id, local_x, local_y, local_z, actor_uuid, actor_name, action, old_state, new_state, rolled_back, target_uuid, target_name ")
                 .append("FROM ").append(prefix).append("blocks ")
                 .append("WHERE dimension = ? AND sublevel_id IS NULL AND rolled_back = 0 ")
-                .append("AND action != 'WRENCH_ROTATE' ")
+                .append("AND action NOT IN ('WRENCH_ROTATE', 'PISTON_MOVE', 'SIGN_EDIT', 'ENTITY_PLACE', 'ENTITY_BREAK', 'ENTITY_KILL') ")
                 .append("AND world_x BETWEEN ? AND ? AND world_y BETWEEN ? AND ? AND world_z BETWEEN ? AND ? ")
                 .append("AND ts >= ? ");
         if (actorName != null && !actorName.isBlank()) {
@@ -557,7 +563,7 @@ public class DatabaseManager implements AutoCloseable {
     ) {
         StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ").append(prefix).append("blocks ")
                 .append("WHERE dimension = ? AND sublevel_id IS NULL AND rolled_back = 0 ")
-                .append("AND action != 'WRENCH_ROTATE' ")
+                .append("AND action NOT IN ('WRENCH_ROTATE', 'PISTON_MOVE', 'SIGN_EDIT', 'ENTITY_PLACE', 'ENTITY_BREAK', 'ENTITY_KILL') ")
                 .append("AND world_x BETWEEN ? AND ? AND world_y BETWEEN ? AND ? AND world_z BETWEEN ? AND ? ")
                 .append("AND ts >= ? ");
         if (actorName != null && !actorName.isBlank()) {
@@ -827,7 +833,9 @@ public class DatabaseManager implements AutoCloseable {
                 action,
                 rs.getString("old_state"),
                 rs.getString("new_state"),
-                rs.getInt("rolled_back") != 0
+                rs.getInt("rolled_back") != 0,
+                rs.getString("target_uuid"),
+                rs.getString("target_name")
         );
     }
 

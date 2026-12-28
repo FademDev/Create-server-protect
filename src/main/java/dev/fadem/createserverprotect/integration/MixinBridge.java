@@ -48,6 +48,8 @@ public final class MixinBridge {
 
     public record BucketPickupSnapshot(BlockPos pos, BlockState state) {}
 
+    public record PistonMoveSnapshot(BlockPos from, BlockPos to, BlockState state) {}
+
     // -------------------------------------------------------------------------
     // Stock Ticker requester context
     // -------------------------------------------------------------------------

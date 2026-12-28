@@ -25,7 +25,9 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -34,9 +36,12 @@ import net.neoforged.neoforge.event.entity.player.PlayerContainerEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.items.IItemHandler;
 
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -50,6 +55,17 @@ import java.util.concurrent.ConcurrentHashMap;
 public class ProtectionEvents {
     private static final Set<UUID> INSPECT_MODE = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, ContainerSnapshot> OPEN_CONTAINERS = new ConcurrentHashMap<>();
+    private static final java.util.Queue<PendingInteract> PENDING_INTERACTS = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    private record PendingInteract(
+            String dimension,
+            BlockPos pos,
+            BlockState beforeState,
+            String actorUuid,
+            String actorName,
+            @org.jetbrains.annotations.Nullable SublevelTracker.SublevelContext sublevelCtx,
+            long timestamp
+    ) {}
     private static final SimpleDateFormat TIME_FMT = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
 
     private record ContainerSnapshot(
@@ -219,6 +235,21 @@ public class ProtectionEvents {
         }
 
         BlockPos pos = event.getPos();
+        if (ProtectConfig.LOG_BLOCKS.get()) {
+            BlockState beforeState = level.getBlockState(pos);
+            if (!beforeState.isAir()) {
+                SublevelTracker.SublevelContext ictx = SublevelTracker.resolveSublevelContext(level, pos);
+                PENDING_INTERACTS.add(new PendingInteract(
+                        level.dimension().location().toString(),
+                        pos.immutable(),
+                        beforeState,
+                        player.getUUID().toString(),
+                        player.getName().getString(),
+                        ictx,
+                        System.currentTimeMillis()
+                ));
+            }
+        }
         if (ProtectConfig.LOG_CONTAINERS.get()) {
             Map<String, Integer> snapshot = snapshotBlockInventory(level, pos);
             if (!snapshot.isEmpty() || level.getBlockEntity(pos) instanceof Container
@@ -231,6 +262,43 @@ public class ProtectionEvents {
                         snapshot
                 ));
             }
+        }
+    }
+
+    @SubscribeEvent
+    public void onServerTick(ServerTickEvent.Post event) {
+        if (PENDING_INTERACTS.isEmpty()) return;
+        var queue = CreateServerProtect.getQueue();
+        if (queue == null) {
+            PENDING_INTERACTS.clear();
+            return;
+        }
+        PendingInteract p;
+        while ((p = PENDING_INTERACTS.poll()) != null) {
+            net.minecraft.resources.ResourceLocation dimLoc = net.minecraft.resources.ResourceLocation.tryParse(p.dimension());
+            if (dimLoc == null) continue;
+            net.minecraft.resources.ResourceKey<Level> key = net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.DIMENSION, dimLoc);
+            Level lvl = event.getServer().getLevel(key);
+            if (lvl == null) continue;
+            BlockState after = lvl.getBlockState(p.pos());
+            if (after.equals(p.beforeState()) || after.isAir()) continue;
+            SublevelTracker.SublevelContext ctx = p.sublevelCtx();
+            queue.enqueueBlock(new BlockLogRecord(
+                    p.timestamp(), p.dimension(),
+                    ctx != null ? ctx.worldX() : p.pos().getX(),
+                    ctx != null ? ctx.worldY() : p.pos().getY(),
+                    ctx != null ? ctx.worldZ() : p.pos().getZ(),
+                    ctx != null ? ctx.sublevelId() : null,
+                    ctx != null ? ctx.localX() : null,
+                    ctx != null ? ctx.localY() : null,
+                    ctx != null ? ctx.localZ() : null,
+                    p.actorUuid(), p.actorName(),
+                    BlockAction.INTERACT,
+                    BlockStateCodec.serialize(p.beforeState()),
+                    BlockStateCodec.serialize(after),
+                    false
+            ));
         }
     }
 
@@ -267,6 +335,9 @@ public class ProtectionEvents {
             if (diff == 0) continue;
 
             ItemAction action = diff > 0 ? ItemAction.PUT : ItemAction.TAKE;
+            String blockPath = BuiltInRegistries.BLOCK.getKey(level.getBlockState(before.pos()).getBlock()).getPath();
+            String extra = (diff > 0 && (blockPath.contains("vault") || blockPath.contains("packager")))
+                    ? "stock_restock" : null;
             queue.enqueueItem(new ItemLogRecord(
                     now, before.dimension(),
                     wx, wy, wz,
@@ -279,7 +350,7 @@ public class ProtectionEvents {
                     action,
                     itemId,
                     Math.abs(diff),
-                    null
+                    extra
             ));
         }
     }
@@ -327,11 +398,18 @@ public class ProtectionEvents {
                     player.sendSystemMessage(Component.literal("§7Записей не найдено."));
                     return;
                 }
+                record TimelineEntry(long ts, long id, MutableComponent line) {}
+                List<TimelineEntry> timeline = new ArrayList<>(blocks.size() + items.size());
                 for (BlockLogRecord r : blocks) {
-                    player.sendSystemMessage(formatBlockRecord(r));
+                    timeline.add(new TimelineEntry(r.timestamp(), r.id(), formatBlockRecord(r)));
                 }
                 for (ItemLogRecord r : items) {
-                    player.sendSystemMessage(formatItemRecord(r));
+                    timeline.add(new TimelineEntry(r.timestamp(), r.id(), formatItemRecord(r)));
+                }
+                timeline.sort(Comparator.comparingLong(TimelineEntry::ts).reversed()
+                        .thenComparing(Comparator.comparingLong(TimelineEntry::id).reversed()));
+                for (TimelineEntry entry : timeline) {
+                    player.sendSystemMessage(entry.line());
                 }
                 if (blocks.size() == limit || items.size() == limit) {
                     MutableComponent nav = Component.literal("§e[След. стр. ▶]")
@@ -347,20 +425,30 @@ public class ProtectionEvents {
     }
 
     public static MutableComponent formatBlockRecord(BlockLogRecord r) {
-        String stateName = r.action() == BlockAction.BREAK
+        String stateName;
+        if (r.action() == BlockAction.SIGN_EDIT) {
+            stateName = "[" + (r.oldBlockState() != null ? r.oldBlockState() : "sign") + "] \"" + (r.newBlockState() != null ? r.newBlockState() : "") + "\"";
+        } else if (r.action() == BlockAction.BREAK
                 || r.action() == BlockAction.EXPLODE
+                || r.action() == BlockAction.FIRE_BURN
                 || r.action() == BlockAction.WRENCH_REMOVE
                 || r.action() == BlockAction.CONTRAPTION_BREAK
                 || r.action() == BlockAction.FLUID_PICKUP
-                ? BlockStateCodec.shortName(r.oldBlockState())
-                : BlockStateCodec.shortName(r.newBlockState() != null ? r.newBlockState() : r.oldBlockState());
+                || r.action() == BlockAction.ENTITY_BREAK
+                || r.action() == BlockAction.ENTITY_KILL) {
+            stateName = BlockStateCodec.shortName(r.oldBlockState());
+        } else {
+            stateName = BlockStateCodec.shortName(r.newBlockState() != null ? r.newBlockState() : r.oldBlockState());
+        }
         String sub = r.sublevelId() != null ? " §b[sub:" + r.sublevelId() + "]" : "";
+        String target = (r.targetName() != null && !r.targetName().isBlank())
+                ? " §c[цель: " + r.targetName() + "]" : "";
         String rb = r.rolledBack() ? " §8(откачено)" : "";
 
         MutableComponent line = Component.literal(
                 "§7" + TIME_FMT.format(new Date(r.timestamp())) + " §f" + r.actorName()
                         + " §e" + r.action() + " §f" + stateName
-                        + " §8(" + r.worldX() + "," + r.worldY() + "," + r.worldZ() + ")" + sub + rb
+                        + " §8(" + r.worldX() + "," + r.worldY() + "," + r.worldZ() + ")" + sub + target + rb
         );
         if (r.sublevelId() != null) {
             line.withStyle(style -> style
@@ -406,12 +494,15 @@ public class ProtectionEvents {
         if (queue == null) return;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return;
+        boolean isSign = be instanceof SignBlockEntity;
         boolean isContainer = (be instanceof Container)
                 || level.getCapability(Capabilities.ItemHandler.BLOCK, pos, null) != null;
-        if (!isContainer) return;
+        if (!isContainer && !isSign) return;
 
-        Map<String, Integer> counts = snapshotBlockInventory(level, pos);
-        if (counts.isEmpty()) return;
+        if (!isSign) {
+            Map<String, Integer> counts = snapshotBlockInventory(level, pos);
+            if (counts.isEmpty()) return;
+        }
 
         try {
             CompoundTag nbt = be.saveWithoutMetadata(level.registryAccess());
@@ -435,6 +526,16 @@ public class ProtectionEvents {
 
     public static Map<String, Integer> snapshotBlockInventory(Level level, BlockPos pos) {
         Map<String, Integer> map = new HashMap<>();
+        BlockState state = level.getBlockState(pos);
+        if (state.getBlock() instanceof ChestBlock chestBlock) {
+            Container combined = ChestBlock.getContainer(chestBlock, state, level, pos, true);
+            if (combined != null) {
+                for (int i = 0; i < combined.getContainerSize(); i++) {
+                    addStack(map, combined.getItem(i));
+                }
+                return map;
+            }
+        }
         BlockEntity be = level.getBlockEntity(pos);
         if (be instanceof Container container) {
             for (int i = 0; i < container.getContainerSize(); i++) {

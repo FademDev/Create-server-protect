@@ -32,6 +32,8 @@ import net.minecraft.world.Container;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.capabilities.Capabilities;
@@ -221,11 +223,18 @@ public final class ProtectCommands {
                     src.sendSuccess(() -> Component.literal("§7Ничего не найдено."), false);
                     return;
                 }
+                record TimelineEntry(long ts, long id, MutableComponent line) {}
+                List<TimelineEntry> timeline = new ArrayList<>(finalBlocks.size() + finalItems.size());
                 for (BlockLogRecord r : finalBlocks) {
-                    src.sendSuccess(() -> ProtectionEvents.formatBlockRecord(r), false);
+                    timeline.add(new TimelineEntry(r.timestamp(), r.id(), ProtectionEvents.formatBlockRecord(r)));
                 }
                 for (ItemLogRecord r : finalItems) {
-                    src.sendSuccess(() -> ProtectionEvents.formatItemRecord(r), false);
+                    timeline.add(new TimelineEntry(r.timestamp(), r.id(), ProtectionEvents.formatItemRecord(r)));
+                }
+                timeline.sort(java.util.Comparator.comparingLong(TimelineEntry::ts).reversed()
+                        .thenComparing(java.util.Comparator.comparingLong(TimelineEntry::id).reversed()));
+                for (TimelineEntry entry : timeline) {
+                    src.sendSuccess(entry::line, false);
                 }
 
                 MutableComponent nav = Component.empty();
@@ -431,6 +440,7 @@ public final class ProtectCommands {
                 List<ItemLogRecord> fallback = List.of();
                 if (r.action() == BlockAction.BREAK
                         || r.action() == BlockAction.EXPLODE
+                        || r.action() == BlockAction.FIRE_BURN
                         || r.action() == BlockAction.WRENCH_REMOVE
                         || r.action() == BlockAction.CONTRAPTION_BREAK) {
                     snap = CreateServerProtect.getDatabase()
@@ -461,6 +471,8 @@ public final class ProtectCommands {
                     BlockState targetState;
                     if (r.action() == BlockAction.BREAK
                             || r.action() == BlockAction.EXPLODE
+                            || r.action() == BlockAction.FIRE_BURN
+                            || r.action() == BlockAction.INTERACT
                             || r.action() == BlockAction.WRENCH_REMOVE
                             || r.action() == BlockAction.CONTRAPTION_BREAK
                             || r.action() == BlockAction.FLUID_PICKUP) {
@@ -475,6 +487,21 @@ public final class ProtectCommands {
                         continue;
                     }
                     level.setBlock(pos, targetState, 3);
+                    if (targetState.getBlock() instanceof DoorBlock) {
+                        DoubleBlockHalf half = targetState.getValue(DoorBlock.HALF);
+                        BlockPos otherPos = (half == DoubleBlockHalf.LOWER) ? pos.above() : pos.below();
+                        DoubleBlockHalf otherHalf = (half == DoubleBlockHalf.LOWER) ? DoubleBlockHalf.UPPER : DoubleBlockHalf.LOWER;
+                        level.setBlock(otherPos, targetState.setValue(DoorBlock.HALF, otherHalf), 3);
+                    } else if (targetState.isAir() && r.newBlockState() != null && r.newBlockState().contains("_door")) {
+                        BlockState prevPlaced = BlockStateCodec.deserialize(level, r.newBlockState());
+                        if (prevPlaced.getBlock() instanceof DoorBlock) {
+                            DoubleBlockHalf half = prevPlaced.getValue(DoorBlock.HALF);
+                            BlockPos otherPos = (half == DoubleBlockHalf.LOWER) ? pos.above() : pos.below();
+                            if (level.getBlockState(otherPos).getBlock() instanceof DoorBlock) {
+                                level.setBlock(otherPos, Blocks.AIR.defaultBlockState(), 3);
+                            }
+                        }
+                    }
                     if (entry.snapshot() != null) {
                         if (restoreContainerFromSnapshot(level, pos, entry.snapshot())) {
                             restoredSnapshotIds.add(entry.snapshot().id());
