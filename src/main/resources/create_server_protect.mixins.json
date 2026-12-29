@@ -11,6 +11,7 @@
     "PistonBaseBlockMixin",
     "FireBlockMixin",
     "SignBlockEntityMixin",
+    "ButtonBlockMixin",
     "CreateWrenchMixin",
     "PackageOrderRequestPacketMixin",
     "StockTickerMixin",

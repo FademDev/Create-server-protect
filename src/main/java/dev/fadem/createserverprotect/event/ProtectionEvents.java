@@ -25,6 +25,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
@@ -64,7 +65,8 @@ public class ProtectionEvents {
             String actorUuid,
             String actorName,
             @org.jetbrains.annotations.Nullable SublevelTracker.SublevelContext sublevelCtx,
-            long timestamp
+            long timestamp,
+            int ticksLeft
     ) {}
     private static final SimpleDateFormat TIME_FMT = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
 
@@ -235,9 +237,9 @@ public class ProtectionEvents {
         }
 
         BlockPos pos = event.getPos();
-        if (ProtectConfig.LOG_BLOCKS.get()) {
+        if (ProtectConfig.LOG_BLOCKS.get() && !event.isCanceled()) {
             BlockState beforeState = level.getBlockState(pos);
-            if (!beforeState.isAir()) {
+            if (!beforeState.isAir() && !(beforeState.getBlock() instanceof ButtonBlock)) {
                 SublevelTracker.SublevelContext ictx = SublevelTracker.resolveSublevelContext(level, pos);
                 PENDING_INTERACTS.add(new PendingInteract(
                         level.dimension().location().toString(),
@@ -246,7 +248,8 @@ public class ProtectionEvents {
                         player.getUUID().toString(),
                         player.getName().getString(),
                         ictx,
-                        System.currentTimeMillis()
+                        System.currentTimeMillis(),
+                        2
                 ));
             }
         }
@@ -273,6 +276,7 @@ public class ProtectionEvents {
             PENDING_INTERACTS.clear();
             return;
         }
+        List<PendingInteract> retry = new ArrayList<>();
         PendingInteract p;
         while ((p = PENDING_INTERACTS.poll()) != null) {
             net.minecraft.resources.ResourceLocation dimLoc = net.minecraft.resources.ResourceLocation.tryParse(p.dimension());
@@ -282,7 +286,17 @@ public class ProtectionEvents {
             Level lvl = event.getServer().getLevel(key);
             if (lvl == null) continue;
             BlockState after = lvl.getBlockState(p.pos());
-            if (after.equals(p.beforeState()) || after.isAir()) continue;
+            if (after.isAir()) continue;
+            if (after.equals(p.beforeState())) {
+                if (p.ticksLeft() > 1) {
+                    retry.add(new PendingInteract(
+                            p.dimension(), p.pos(), p.beforeState(),
+                            p.actorUuid(), p.actorName(), p.sublevelCtx(),
+                            p.timestamp(), p.ticksLeft() - 1
+                    ));
+                }
+                continue;
+            }
             SublevelTracker.SublevelContext ctx = p.sublevelCtx();
             queue.enqueueBlock(new BlockLogRecord(
                     p.timestamp(), p.dimension(),
@@ -299,6 +313,9 @@ public class ProtectionEvents {
                     BlockStateCodec.serialize(after),
                     false
             ));
+        }
+        if (!retry.isEmpty()) {
+            PENDING_INTERACTS.addAll(retry);
         }
     }
 

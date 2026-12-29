@@ -31,6 +31,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
@@ -486,21 +487,26 @@ public final class ProtectCommands {
                     } else {
                         continue;
                     }
-                    level.setBlock(pos, targetState, 3);
                     if (targetState.getBlock() instanceof DoorBlock) {
                         DoubleBlockHalf half = targetState.getValue(DoorBlock.HALF);
                         BlockPos otherPos = (half == DoubleBlockHalf.LOWER) ? pos.above() : pos.below();
                         DoubleBlockHalf otherHalf = (half == DoubleBlockHalf.LOWER) ? DoubleBlockHalf.UPPER : DoubleBlockHalf.LOWER;
-                        level.setBlock(otherPos, targetState.setValue(DoorBlock.HALF, otherHalf), 3);
-                    } else if (targetState.isAir() && r.newBlockState() != null && r.newBlockState().contains("_door")) {
+                        int doorFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
+                        level.setBlock(pos, targetState, doorFlags);
+                        level.setBlock(otherPos, targetState.setValue(DoorBlock.HALF, otherHalf), doorFlags);
+                    } else if (targetState.isAir() && r.newBlockState() != null && r.newBlockState().contains("door")) {
+                        int doorFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
                         BlockState prevPlaced = BlockStateCodec.deserialize(level, r.newBlockState());
+                        level.setBlock(pos, targetState, doorFlags);
                         if (prevPlaced.getBlock() instanceof DoorBlock) {
                             DoubleBlockHalf half = prevPlaced.getValue(DoorBlock.HALF);
                             BlockPos otherPos = (half == DoubleBlockHalf.LOWER) ? pos.above() : pos.below();
                             if (level.getBlockState(otherPos).getBlock() instanceof DoorBlock) {
-                                level.setBlock(otherPos, Blocks.AIR.defaultBlockState(), 3);
+                                level.setBlock(otherPos, Blocks.AIR.defaultBlockState(), doorFlags);
                             }
                         }
+                    } else {
+                        level.setBlock(pos, targetState, 3);
                     }
                     if (entry.snapshot() != null) {
                         if (restoreContainerFromSnapshot(level, pos, entry.snapshot())) {

@@ -25,7 +25,8 @@ public class ProtectMixinPlugin implements IMixinConfigPlugin {
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
         if (mixinClassName.endsWith(".PistonBaseBlockMixin")
                 || mixinClassName.endsWith(".FireBlockMixin")
-                || mixinClassName.endsWith(".SignBlockEntityMixin")) {
+                || mixinClassName.endsWith(".SignBlockEntityMixin")
+                || mixinClassName.endsWith(".ButtonBlockMixin")) {
             return true;
         }
         if (mixinClassName.endsWith(".HopperBlockEntityMixin")

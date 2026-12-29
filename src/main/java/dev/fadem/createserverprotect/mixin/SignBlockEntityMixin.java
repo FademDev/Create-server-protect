@@ -21,12 +21,12 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 /**
- * Logs sign text edits and snapshots the sign NBT so text can be inspected and restored.
+ * Logs sign text edits and snapshots the previous sign NBT before update so text can be restored.
  */
 @Mixin(SignBlockEntity.class)
 public abstract class SignBlockEntityMixin {
 
-    @Inject(method = "updateSignText", at = @At("RETURN"), require = 0)
+    @Inject(method = "updateSignText", at = @At("HEAD"), require = 0)
     private void csp$onSignTextUpdated(Player player, boolean isFrontText, List<FilteredText> text, CallbackInfo ci) {
         if (!ProtectConfig.LOG_BLOCKS.get()) return;
         SignBlockEntity self = (SignBlockEntity) (Object) this;
@@ -43,7 +43,7 @@ public abstract class SignBlockEntityMixin {
         int wy = ctx != null ? ctx.worldY() : pos.getY();
         int wz = ctx != null ? ctx.worldZ() : pos.getZ();
 
-        String preview = text.stream()
+        String preview = text == null ? "" : text.stream()
                 .map(FilteredText::raw)
                 .filter(s -> s != null && !s.isBlank())
                 .collect(Collectors.joining(" | "));
@@ -51,7 +51,10 @@ public abstract class SignBlockEntityMixin {
             preview = preview.substring(0, 117) + "...";
         }
         String side = isFrontText ? "front" : "back";
+        String actorUuid = player != null ? player.getUUID().toString() : "environment";
+        String actorName = player != null ? player.getName().getString() : "Environment";
 
+        // Save snapshot BEFORE updateSignText overwrites the previous lines
         ProtectionEvents.saveContainerSnapshot(level, pos, now, dim, wx, wy, wz, ctx);
 
         queue.enqueueBlock(new BlockLogRecord(
@@ -60,8 +63,8 @@ public abstract class SignBlockEntityMixin {
                 ctx != null ? ctx.localX() : null,
                 ctx != null ? ctx.localY() : null,
                 ctx != null ? ctx.localZ() : null,
-                player.getUUID().toString(),
-                player.getName().getString(),
+                actorUuid,
+                actorName,
                 BlockAction.SIGN_EDIT,
                 side,
                 preview.isEmpty() ? "(пусто)" : preview,
