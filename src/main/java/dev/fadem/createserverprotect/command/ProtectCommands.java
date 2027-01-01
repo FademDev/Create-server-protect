@@ -33,10 +33,14 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CarpetBlock;
 import net.minecraft.world.level.block.DoorBlock;
-import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.block.DoublePlantBlock;
+import net.minecraft.world.level.block.BushBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
 
@@ -460,10 +464,8 @@ public final class ProtectCommands {
                     src.sendSuccess(() -> Component.literal("§6[Protect] §7Подходящих обычных блоков для отката не найдено."), false);
                     return;
                 }
-                List<Long> revertedIds = new ArrayList<>(entries.size());
-                List<Long> restoredSnapshotIds = new ArrayList<>();
-                int applied = 0;
-                int restoredContainers = 0;
+                record PlannedRollback(RollbackEntry entry, BlockPos pos, BlockState targetState, int phase) {}
+                List<PlannedRollback> planned = new ArrayList<>(entries.size());
                 for (RollbackEntry entry : entries) {
                     BlockLogRecord r = entry.record();
                     // Safety guard: never roll back sub-level blocks
@@ -487,39 +489,68 @@ public final class ProtectCommands {
                     } else {
                         continue;
                     }
-                    if (targetState.getBlock() instanceof DoorBlock) {
-                        DoubleBlockHalf half = targetState.getValue(DoorBlock.HALF);
+                    int phase = computeRollbackPhase(level, pos, targetState);
+                    planned.add(new PlannedRollback(entry, pos, targetState, phase));
+                }
+
+                // Restore solid support blocks first (0), then double blocks bottom-up (1), then carpets/plants/attachments (2)
+                planned.sort(java.util.Comparator
+                        .comparingInt(PlannedRollback::phase)
+                        .thenComparingInt(p -> p.pos().getY()));
+
+                int safeFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
+                List<Long> revertedIds = new ArrayList<>(planned.size());
+                List<Long> restoredSnapshotIds = new ArrayList<>();
+                List<PlannedRollback> pendingSnapshots = new ArrayList<>();
+                int applied = 0;
+                int restoredContainers = 0;
+
+                for (PlannedRollback p : planned) {
+                    BlockLogRecord r = p.entry().record();
+                    BlockPos pos = p.pos();
+                    BlockState targetState = p.targetState();
+
+                    if (targetState.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+                        DoubleBlockHalf half = targetState.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF);
                         BlockPos otherPos = (half == DoubleBlockHalf.LOWER) ? pos.above() : pos.below();
                         DoubleBlockHalf otherHalf = (half == DoubleBlockHalf.LOWER) ? DoubleBlockHalf.UPPER : DoubleBlockHalf.LOWER;
-                        int doorFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
-                        level.setBlock(pos, targetState, doorFlags);
-                        level.setBlock(otherPos, targetState.setValue(DoorBlock.HALF, otherHalf), doorFlags);
-                    } else if (targetState.isAir() && r.newBlockState() != null && r.newBlockState().contains("door")) {
-                        int doorFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
+                        level.setBlock(pos, targetState, safeFlags);
+                        level.setBlock(otherPos, targetState.setValue(BlockStateProperties.DOUBLE_BLOCK_HALF, otherHalf), safeFlags);
+                    } else if (targetState.isAir() && r.newBlockState() != null) {
                         BlockState prevPlaced = BlockStateCodec.deserialize(level, r.newBlockState());
-                        level.setBlock(pos, targetState, doorFlags);
-                        if (prevPlaced.getBlock() instanceof DoorBlock) {
-                            DoubleBlockHalf half = prevPlaced.getValue(DoorBlock.HALF);
+                        if (prevPlaced.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+                            DoubleBlockHalf half = prevPlaced.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF);
                             BlockPos otherPos = (half == DoubleBlockHalf.LOWER) ? pos.above() : pos.below();
-                            if (level.getBlockState(otherPos).getBlock() instanceof DoorBlock) {
-                                level.setBlock(otherPos, Blocks.AIR.defaultBlockState(), doorFlags);
+                            level.setBlock(pos, targetState, safeFlags);
+                            if (level.getBlockState(otherPos).hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+                                level.setBlock(otherPos, Blocks.AIR.defaultBlockState(), safeFlags);
                             }
+                        } else {
+                            level.setBlock(pos, targetState, safeFlags);
                         }
                     } else {
-                        level.setBlock(pos, targetState, 3);
+                        level.setBlock(pos, targetState, p.phase() >= 2 ? safeFlags : Block.UPDATE_CLIENTS | Block.UPDATE_SUPPRESS_DROPS);
                     }
-                    if (entry.snapshot() != null) {
-                        if (restoreContainerFromSnapshot(level, pos, entry.snapshot())) {
-                            restoredSnapshotIds.add(entry.snapshot().id());
-                            restoredContainers++;
-                        }
-                    } else if (!entry.fallbackItems().isEmpty()) {
-                        if (restoreContainerFromItemLogs(level, pos, entry.fallbackItems())) {
-                            restoredContainers++;
-                        }
+
+                    if (p.entry().snapshot() != null || !p.entry().fallbackItems().isEmpty()) {
+                        pendingSnapshots.add(p);
                     }
                     revertedIds.add(r.id());
                     applied++;
+                }
+
+                // Restore BlockEntity NBT / Data Components after all blocks are in place
+                for (PlannedRollback p : pendingSnapshots) {
+                    if (p.entry().snapshot() != null) {
+                        if (restoreContainerFromSnapshot(level, p.pos(), p.entry().snapshot())) {
+                            restoredSnapshotIds.add(p.entry().snapshot().id());
+                            restoredContainers++;
+                        }
+                    } else if (!p.entry().fallbackItems().isEmpty()) {
+                        if (restoreContainerFromItemLogs(level, p.pos(), p.entry().fallbackItems())) {
+                            restoredContainers++;
+                        }
+                    }
                 }
 
                 final int finalApplied = applied;
@@ -539,6 +570,21 @@ public final class ProtectCommands {
         });
 
         return 1;
+    }
+
+    private static int computeRollbackPhase(ServerLevel level, BlockPos pos, BlockState targetState) {
+        if (targetState.isAir()) return 0;
+        if (targetState.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)
+                || targetState.getBlock() instanceof DoorBlock
+                || targetState.getBlock() instanceof DoublePlantBlock) {
+            return 1;
+        }
+        if (targetState.getBlock() instanceof CarpetBlock
+                || targetState.getBlock() instanceof BushBlock
+                || !targetState.isCollisionShapeFullBlock(level, pos)) {
+            return 2;
+        }
+        return 0;
     }
 
     private static boolean restoreContainerFromSnapshot(ServerLevel level, BlockPos pos, ContainerSnapshotRecord snapshot) {

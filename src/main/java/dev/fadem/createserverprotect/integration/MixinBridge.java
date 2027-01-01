@@ -29,6 +29,8 @@ import java.util.UUID;
  */
 public final class MixinBridge {
     private static final ThreadLocal<ServerPlayer> STOCK_REQUESTER = new ThreadLocal<>();
+    private static final ThreadLocal<ServerPlayer> BEACON_EDITOR = new ThreadLocal<>();
+    private static final ThreadLocal<Player> LECTERN_TAKER = new ThreadLocal<>();
 
     // Cached Create reflection handles
     private static volatile Field ctxWorldField;
@@ -68,6 +70,38 @@ public final class MixinBridge {
 
     public static void clearStockRequester() {
         STOCK_REQUESTER.remove();
+    }
+
+    public static void setBeaconEditor(@Nullable ServerPlayer player) {
+        if (player == null) {
+            BEACON_EDITOR.remove();
+        } else {
+            BEACON_EDITOR.set(player);
+        }
+    }
+
+    public static @Nullable ServerPlayer getBeaconEditor() {
+        return BEACON_EDITOR.get();
+    }
+
+    public static void clearBeaconEditor() {
+        BEACON_EDITOR.remove();
+    }
+
+    public static void setLecternTaker(@Nullable Player player) {
+        if (player == null) {
+            LECTERN_TAKER.remove();
+        } else {
+            LECTERN_TAKER.set(player);
+        }
+    }
+
+    public static @Nullable Player getLecternTaker() {
+        return LECTERN_TAKER.get();
+    }
+
+    public static void clearLecternTaker() {
+        LECTERN_TAKER.remove();
     }
 
     /**

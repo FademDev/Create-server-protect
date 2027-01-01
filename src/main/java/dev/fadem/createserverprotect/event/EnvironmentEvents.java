@@ -368,9 +368,14 @@ public class EnvironmentEvents {
 
         if (!ProtectConfig.LOG_FLUIDS.get() || !(stack.getItem() instanceof BucketItem bucket)) return;
 
+        BlockState clickedState = level.getBlockState(clickedPos);
+        // Waterlogged blocks are logged accurately by BucketItemMixin with before/after BlockState
+        if (clickedState.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)) {
+            return;
+        }
+
         BlockPos targetPos = event.getFace() != null ? clickedPos.relative(event.getFace()) : clickedPos;
         if (stack.is(Items.BUCKET)) {
-            BlockState clickedState = level.getBlockState(clickedPos);
             Fluid fluid = clickedState.getFluidState().getType();
             BlockPos pickupPos = clickedPos;
             if (fluid == Fluids.EMPTY) {

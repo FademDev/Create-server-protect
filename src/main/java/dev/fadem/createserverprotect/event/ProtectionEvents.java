@@ -23,16 +23,42 @@ import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.BucketItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.SpawnEggItem;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CakeBlock;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.ConduitBlock;
+import net.minecraft.world.level.block.DecoratedPotBlock;
+import net.minecraft.world.level.block.FlowerPotBlock;
+import net.minecraft.world.level.block.JukeboxBlock;
+import net.minecraft.world.level.block.LecternBlock;
+import net.minecraft.world.level.block.TrialSpawnerBlock;
+import net.minecraft.world.level.block.VaultBlock;
+import net.minecraft.world.level.block.entity.BannerBlockEntity;
+import net.minecraft.world.level.block.entity.BeaconBlockEntity;
+import net.minecraft.world.level.block.entity.BeehiveBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BrushableBlockEntity;
+import net.minecraft.world.level.block.entity.CampfireBlockEntity;
+import net.minecraft.world.level.block.entity.DecoratedPotBlockEntity;
+import net.minecraft.world.level.block.entity.EnchantingTableBlockEntity;
+import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
+import net.minecraft.world.level.block.entity.LecternBlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.level.block.entity.SkullBlockEntity;
+import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
+import net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.Property;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.capabilities.Capabilities;
+import net.neoforged.neoforge.common.util.TriState;
 import net.neoforged.neoforge.event.entity.player.PlayerContainerEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
@@ -57,6 +83,7 @@ public class ProtectionEvents {
     private static final Set<UUID> INSPECT_MODE = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, ContainerSnapshot> OPEN_CONTAINERS = new ConcurrentHashMap<>();
     private static final java.util.Queue<PendingInteract> PENDING_INTERACTS = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final Map<String, Long> RECENT_PLACES = new ConcurrentHashMap<>();
 
     private record PendingInteract(
             String dimension,
@@ -66,8 +93,88 @@ public class ProtectionEvents {
             String actorName,
             @org.jetbrains.annotations.Nullable SublevelTracker.SublevelContext sublevelCtx,
             long timestamp,
-            int ticksLeft
-    ) {}
+            int ticksLeft,
+            @org.jetbrains.annotations.Nullable String handItemId,
+            int handItemCount,
+            boolean isSpawnEgg,
+            @org.jetbrains.annotations.Nullable String beforePotItemId,
+            int beforePotItemCount,
+            @org.jetbrains.annotations.Nullable String beforeJukeboxRecordId,
+            @org.jetbrains.annotations.Nullable Map<String, Integer> beforeCampfireCounts,
+            @org.jetbrains.annotations.Nullable String beforeTrialSpawnerEntity
+    ) {
+        PendingInteract withTicksLeft(int nextTicksLeft) {
+            return new PendingInteract(
+                    dimension, pos, beforeState, actorUuid, actorName, sublevelCtx, timestamp, nextTicksLeft,
+                    handItemId, handItemCount, isSpawnEgg, beforePotItemId, beforePotItemCount,
+                    beforeJukeboxRecordId, beforeCampfireCounts, beforeTrialSpawnerEntity
+            );
+        }
+    }
+
+    private static String posKey(String dim, BlockPos pos) {
+        return dim + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ();
+    }
+
+    public static void markRecentlyPlaced(String dim, BlockPos pos, long timestamp) {
+        RECENT_PLACES.put(posKey(dim, pos), timestamp);
+    }
+
+    private static boolean isRecentlyPlaced(String dim, BlockPos pos, long interactTs) {
+        Long placedTs = RECENT_PLACES.get(posKey(dim, pos));
+        if (placedTs == null) return false;
+        long diff = placedTs - interactTs;
+        return diff >= -100L && diff <= 500L;
+    }
+
+    private static void pruneRecentPlaces(long now) {
+        if (RECENT_PLACES.size() > 64) {
+            RECENT_PLACES.entrySet().removeIf(e -> now - e.getValue() > 1000L);
+        }
+    }
+
+    private static @org.jetbrains.annotations.Nullable String readTrialSpawnerEntityId(Level level, BlockPos pos) {
+        BlockEntity be = level.getBlockEntity(pos);
+        if (!(be instanceof TrialSpawnerBlockEntity)) return null;
+        try {
+            CompoundTag nbt = be.saveWithoutMetadata(level.registryAccess());
+            if (nbt.contains("spawn_data", 10)) {
+                CompoundTag spawnData = nbt.getCompound("spawn_data");
+                if (spawnData.contains("entity", 10)) {
+                    CompoundTag entity = spawnData.getCompound("entity");
+                    if (entity.contains("id", 8)) {
+                        return entity.getString("id");
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Map<String, Integer> snapshotCampfire(CampfireBlockEntity campfire) {
+        Map<String, Integer> map = new HashMap<>();
+        for (ItemStack s : campfire.getItems()) {
+            addStack(map, s);
+        }
+        return map;
+    }
+
+    private static boolean onlyWaterloggedChanged(BlockState before, BlockState after) {
+        if (!before.hasProperty(BlockStateProperties.WATERLOGGED) || !after.hasProperty(BlockStateProperties.WATERLOGGED)) {
+            return false;
+        }
+        if (before.getValue(BlockStateProperties.WATERLOGGED).equals(after.getValue(BlockStateProperties.WATERLOGGED))) {
+            return false;
+        }
+        for (Property<?> prop : before.getProperties()) {
+            if (prop == BlockStateProperties.WATERLOGGED) continue;
+            if (!after.hasProperty(prop)) return false;
+            if (!before.getValue(prop).equals(after.getValue(prop))) {
+                return false;
+            }
+        }
+        return true;
+    }
     private static final SimpleDateFormat TIME_FMT = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
 
     private record ContainerSnapshot(
@@ -192,12 +299,14 @@ public class ProtectionEvents {
 
         SublevelTracker.SublevelContext ctx = SublevelTracker.resolveSublevelContext(level, pos);
         String dim = level.dimension().location().toString();
+        long now = System.currentTimeMillis();
+        markRecentlyPlaced(dim, pos, now);
         int wx = ctx != null ? ctx.worldX() : pos.getX();
         int wy = ctx != null ? ctx.worldY() : pos.getY();
         int wz = ctx != null ? ctx.worldZ() : pos.getZ();
         CreateItemTransportHook.recordBlockPlaced(dim, wx, wy, wz, ctx, actorUuid, actorName);
         queue.enqueueBlock(new BlockLogRecord(
-                System.currentTimeMillis(),
+                now,
                 dim, wx, wy, wz,
                 ctx != null ? ctx.sublevelId() : null,
                 ctx != null ? ctx.localX() : null,
@@ -237,10 +346,43 @@ public class ProtectionEvents {
         }
 
         BlockPos pos = event.getPos();
-        if (ProtectConfig.LOG_BLOCKS.get() && !event.isCanceled()) {
+        if (ProtectConfig.LOG_BLOCKS.get() && !event.isCanceled() && event.getUseBlock() != TriState.FALSE) {
             BlockState beforeState = level.getBlockState(pos);
-            if (!beforeState.isAir() && !(beforeState.getBlock() instanceof ButtonBlock)) {
+            ItemStack mainHand = player.getMainHandItem();
+            boolean isBucket = mainHand.getItem() instanceof BucketItem;
+            if (!beforeState.isAir()
+                    && !isBucket
+                    && !(beforeState.getBlock() instanceof ButtonBlock)
+                    && !(beforeState.getBlock() instanceof ConduitBlock)) {
                 SublevelTracker.SublevelContext ictx = SublevelTracker.resolveSublevelContext(level, pos);
+                String handItemId = mainHand.isEmpty() ? null : BuiltInRegistries.ITEM.getKey(mainHand.getItem()).toString();
+                int handItemCount = mainHand.isEmpty() ? 0 : mainHand.getCount();
+                boolean isSpawnEgg = mainHand.getItem() instanceof SpawnEggItem;
+
+                String beforePotItemId = null;
+                int beforePotItemCount = 0;
+                String beforeJukeboxRecordId = null;
+                Map<String, Integer> beforeCampfireCounts = null;
+                String beforeTrialSpawnerEntity = null;
+
+                BlockEntity be = level.getBlockEntity(pos);
+                if (be instanceof DecoratedPotBlockEntity pot) {
+                    ItemStack potItem = pot.getTheItem();
+                    if (!potItem.isEmpty()) {
+                        beforePotItemId = BuiltInRegistries.ITEM.getKey(potItem.getItem()).toString();
+                        beforePotItemCount = potItem.getCount();
+                    }
+                } else if (be instanceof JukeboxBlockEntity jukebox) {
+                    ItemStack rec = jukebox.getTheItem();
+                    if (!rec.isEmpty()) {
+                        beforeJukeboxRecordId = BuiltInRegistries.ITEM.getKey(rec.getItem()).toString();
+                    }
+                } else if (be instanceof CampfireBlockEntity campfire) {
+                    beforeCampfireCounts = snapshotCampfire(campfire);
+                } else if (be instanceof TrialSpawnerBlockEntity) {
+                    beforeTrialSpawnerEntity = readTrialSpawnerEntityId(level, pos);
+                }
+
                 PENDING_INTERACTS.add(new PendingInteract(
                         level.dimension().location().toString(),
                         pos.immutable(),
@@ -249,7 +391,15 @@ public class ProtectionEvents {
                         player.getName().getString(),
                         ictx,
                         System.currentTimeMillis(),
-                        2
+                        2,
+                        handItemId,
+                        handItemCount,
+                        isSpawnEgg,
+                        beforePotItemId,
+                        beforePotItemCount,
+                        beforeJukeboxRecordId,
+                        beforeCampfireCounts,
+                        beforeTrialSpawnerEntity
                 ));
             }
         }
@@ -271,6 +421,7 @@ public class ProtectionEvents {
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
         if (PENDING_INTERACTS.isEmpty()) return;
+        pruneRecentPlaces(System.currentTimeMillis());
         var queue = CreateServerProtect.getQueue();
         if (queue == null) {
             PENDING_INTERACTS.clear();
@@ -285,28 +436,229 @@ public class ProtectionEvents {
                     net.minecraft.core.registries.Registries.DIMENSION, dimLoc);
             Level lvl = event.getServer().getLevel(key);
             if (lvl == null) continue;
+
+            SublevelTracker.SublevelContext ctx = p.sublevelCtx();
+            int wx = ctx != null ? ctx.worldX() : p.pos().getX();
+            int wy = ctx != null ? ctx.worldY() : p.pos().getY();
+            int wz = ctx != null ? ctx.worldZ() : p.pos().getZ();
+            String subId = ctx != null ? ctx.sublevelId() : null;
+            Integer lx = ctx != null ? ctx.localX() : null;
+            Integer ly = ctx != null ? ctx.localY() : null;
+            Integer lz = ctx != null ? ctx.localZ() : null;
+
             BlockState after = lvl.getBlockState(p.pos());
+            BlockEntity afterBe = lvl.getBlockEntity(p.pos());
+
+            // 1. Decorated pot (BlockState does not change when inserting/taking items)
+            if (p.beforeState().getBlock() instanceof DecoratedPotBlock && afterBe instanceof DecoratedPotBlockEntity pot) {
+                ItemStack afterItem = pot.getTheItem();
+                String afterId = afterItem.isEmpty() ? null : BuiltInRegistries.ITEM.getKey(afterItem.getItem()).toString();
+                int afterCount = afterItem.isEmpty() ? 0 : afterItem.getCount();
+                if (afterCount != p.beforePotItemCount() || !java.util.Objects.equals(afterId, p.beforePotItemId())) {
+                    if (afterCount > p.beforePotItemCount() && afterId != null) {
+                        queue.enqueueItem(new ItemLogRecord(
+                                p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                                p.actorUuid(), p.actorName(), ItemAction.PUT, afterId,
+                                afterCount - p.beforePotItemCount(), "decorated_pot"
+                        ));
+                    } else if (p.beforePotItemCount() > afterCount && p.beforePotItemId() != null) {
+                        queue.enqueueItem(new ItemLogRecord(
+                                p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                                p.actorUuid(), p.actorName(), ItemAction.TAKE, p.beforePotItemId(),
+                                p.beforePotItemCount() - afterCount, "decorated_pot"
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            // 2. Campfire cooking items (BlockState does not change when placing food)
+            if (p.beforeCampfireCounts() != null && afterBe instanceof CampfireBlockEntity campfire) {
+                Map<String, Integer> afterCounts = snapshotCampfire(campfire);
+                boolean changed = false;
+                for (Map.Entry<String, Integer> entry : afterCounts.entrySet()) {
+                    int diff = entry.getValue() - p.beforeCampfireCounts().getOrDefault(entry.getKey(), 0);
+                    if (diff > 0) {
+                        changed = true;
+                        queue.enqueueItem(new ItemLogRecord(
+                                p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                                p.actorUuid(), p.actorName(), ItemAction.PUT, entry.getKey(), diff, "campfire"
+                        ));
+                    }
+                }
+                if (changed) continue;
+            }
+
+            // 3. Trial spawner spawn egg insertion (BlockState does not change)
+            if (p.beforeState().getBlock() instanceof TrialSpawnerBlock && afterBe instanceof TrialSpawnerBlockEntity) {
+                String afterEntity = readTrialSpawnerEntityId(lvl, p.pos());
+                if (afterEntity != null && !afterEntity.equals(p.beforeTrialSpawnerEntity())) {
+                    String itemId = p.handItemId() != null ? p.handItemId() : afterEntity;
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.PUT, itemId, 1,
+                            "trial_spawner:" + afterEntity
+                    ));
+                    continue;
+                }
+            }
+
+            // 4. Cake last bite (becomes air)
+            if (p.beforeState().getBlock() instanceof CakeBlock && after.isAir()) {
+                queue.enqueueItem(new ItemLogRecord(
+                        p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                        p.actorUuid(), p.actorName(), ItemAction.TAKE, "minecraft:cake", 1, "cake_eat"
+                ));
+                queue.enqueueBlock(new BlockLogRecord(
+                        p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                        p.actorUuid(), p.actorName(), BlockAction.INTERACT,
+                        BlockStateCodec.serialize(p.beforeState()), BlockStateCodec.serialize(after), false,
+                        null, "cake_eat"
+                ));
+                continue;
+            }
+
             if (after.isAir()) continue;
+
+            // Suppress false INTERACT if a block was placed at this exact position right after RightClickBlock
+            if (isRecentlyPlaced(p.dimension(), p.pos(), p.timestamp())) continue;
+
             if (after.equals(p.beforeState())) {
                 if (p.ticksLeft() > 1) {
-                    retry.add(new PendingInteract(
-                            p.dimension(), p.pos(), p.beforeState(),
-                            p.actorUuid(), p.actorName(), p.sublevelCtx(),
-                            p.timestamp(), p.ticksLeft() - 1
+                    retry.add(p.withTicksLeft(p.ticksLeft() - 1));
+                }
+                continue;
+            }
+
+            // 5. Flower pot plant / take
+            if (p.beforeState().getBlock() instanceof FlowerPotBlock beforePot
+                    && after.getBlock() instanceof FlowerPotBlock afterPot) {
+                boolean wasEmpty = beforePot == Blocks.FLOWER_POT;
+                boolean isEmpty = afterPot == Blocks.FLOWER_POT;
+                if (wasEmpty && !isEmpty) {
+                    String plantId = BuiltInRegistries.BLOCK.getKey(afterPot.getPotted()).toString();
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.PUT, plantId, 1, "flower_pot"
+                    ));
+                    queue.enqueueBlock(new BlockLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), BlockAction.INTERACT,
+                            BlockStateCodec.serialize(p.beforeState()), BlockStateCodec.serialize(after), false,
+                            null, "flower_pot_put"
+                    ));
+                } else if (!wasEmpty && isEmpty) {
+                    String plantId = BuiltInRegistries.BLOCK.getKey(beforePot.getPotted()).toString();
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.TAKE, plantId, 1, "flower_pot"
+                    ));
+                    queue.enqueueBlock(new BlockLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), BlockAction.INTERACT,
+                            BlockStateCodec.serialize(p.beforeState()), BlockStateCodec.serialize(after), false,
+                            null, "flower_pot_take"
                     ));
                 }
                 continue;
             }
-            SublevelTracker.SublevelContext ctx = p.sublevelCtx();
+
+            // Ignore block replacement (not an interaction with the same block)
+            if (p.beforeState().getBlock() != after.getBlock()) continue;
+
+            // 6. Waterlogged state toggle (flooding / draining)
+            if (onlyWaterloggedChanged(p.beforeState(), after)) {
+                boolean flooded = Boolean.TRUE.equals(after.getValue(BlockStateProperties.WATERLOGGED));
+                queue.enqueueBlock(new BlockLogRecord(
+                        p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                        p.actorUuid(), p.actorName(),
+                        flooded ? BlockAction.FLUID_PLACE : BlockAction.FLUID_PICKUP,
+                        BlockStateCodec.serialize(p.beforeState()), BlockStateCodec.serialize(after), false
+                ));
+                continue;
+            }
+
+            // 7. Lectern book placement / removal
+            if (p.beforeState().getBlock() instanceof LecternBlock) {
+                boolean hadBook = Boolean.TRUE.equals(p.beforeState().getValue(LecternBlock.HAS_BOOK));
+                boolean hasBook = Boolean.TRUE.equals(after.getValue(LecternBlock.HAS_BOOK));
+                if (!hadBook && hasBook) {
+                    String bookId = p.handItemId() != null ? p.handItemId() : "minecraft:book";
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.PUT, bookId, 1, "lectern"
+                    ));
+                    continue;
+                } else if (hadBook && !hasBook) {
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.TAKE, "minecraft:book", 1, "lectern"
+                    ));
+                    continue;
+                }
+            }
+
+            // 8. Jukebox disc insert / eject (ignore empty jukebox clicks)
+            if (p.beforeState().getBlock() instanceof JukeboxBlock) {
+                boolean hadRec = Boolean.TRUE.equals(p.beforeState().getValue(JukeboxBlock.HAS_RECORD));
+                boolean hasRec = Boolean.TRUE.equals(after.getValue(JukeboxBlock.HAS_RECORD));
+                if (!hadRec && hasRec) {
+                    String recId = p.handItemId() != null ? p.handItemId() : "minecraft:music_disc";
+                    if (afterBe instanceof JukeboxBlockEntity jukebox && !jukebox.getTheItem().isEmpty()) {
+                        recId = BuiltInRegistries.ITEM.getKey(jukebox.getTheItem().getItem()).toString();
+                    }
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.PUT, recId, 1, "jukebox"
+                    ));
+                } else if (hadRec && !hasRec) {
+                    String recId = p.beforeJukeboxRecordId() != null ? p.beforeJukeboxRecordId() : "minecraft:music_disc";
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.TAKE, recId, 1, "jukebox"
+                    ));
+                }
+                continue;
+            }
+
+            // 9. Cake eat bite
+            if (p.beforeState().getBlock() instanceof CakeBlock) {
+                int beforeBites = p.beforeState().getValue(CakeBlock.BITES);
+                int afterBites = after.getValue(CakeBlock.BITES);
+                if (afterBites > beforeBites) {
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.TAKE, "minecraft:cake", 1, "cake_eat"
+                    ));
+                    queue.enqueueBlock(new BlockLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), BlockAction.INTERACT,
+                            BlockStateCodec.serialize(p.beforeState()), BlockStateCodec.serialize(after), false,
+                            null, "cake_eat"
+                    ));
+                }
+                continue;
+            }
+
+            // 10. Vault unlock with trial key
+            if (p.beforeState().getBlock() instanceof VaultBlock) {
+                if (p.handItemId() != null && p.handItemId().contains("trial_key")) {
+                    queue.enqueueItem(new ItemLogRecord(
+                            p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                            p.actorUuid(), p.actorName(), ItemAction.PUT, p.handItemId(), 1, "vault_unlock"
+                    ));
+                }
+                queue.enqueueBlock(new BlockLogRecord(
+                        p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
+                        p.actorUuid(), p.actorName(), BlockAction.INTERACT,
+                        BlockStateCodec.serialize(p.beforeState()), BlockStateCodec.serialize(after), false,
+                        null, "vault_unlock"
+                ));
+                continue;
+            }
+
             queue.enqueueBlock(new BlockLogRecord(
-                    p.timestamp(), p.dimension(),
-                    ctx != null ? ctx.worldX() : p.pos().getX(),
-                    ctx != null ? ctx.worldY() : p.pos().getY(),
-                    ctx != null ? ctx.worldZ() : p.pos().getZ(),
-                    ctx != null ? ctx.sublevelId() : null,
-                    ctx != null ? ctx.localX() : null,
-                    ctx != null ? ctx.localY() : null,
-                    ctx != null ? ctx.localZ() : null,
+                    p.timestamp(), p.dimension(), wx, wy, wz, subId, lx, ly, lz,
                     p.actorUuid(), p.actorName(),
                     BlockAction.INTERACT,
                     BlockStateCodec.serialize(p.beforeState()),
@@ -511,12 +863,24 @@ public class ProtectionEvents {
         if (queue == null) return;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return;
-        boolean isSign = be instanceof SignBlockEntity;
+        boolean alwaysSaveNbt = be instanceof SignBlockEntity
+                || be instanceof BannerBlockEntity
+                || be instanceof CampfireBlockEntity
+                || be instanceof TrialSpawnerBlockEntity
+                || be instanceof SpawnerBlockEntity
+                || be instanceof BrushableBlockEntity
+                || be instanceof DecoratedPotBlockEntity
+                || be instanceof LecternBlockEntity
+                || be instanceof JukeboxBlockEntity
+                || be instanceof SkullBlockEntity
+                || be instanceof BeaconBlockEntity
+                || be instanceof BeehiveBlockEntity
+                || be instanceof EnchantingTableBlockEntity;
         boolean isContainer = (be instanceof Container)
                 || level.getCapability(Capabilities.ItemHandler.BLOCK, pos, null) != null;
-        if (!isContainer && !isSign) return;
+        if (!isContainer && !alwaysSaveNbt) return;
 
-        if (!isSign) {
+        if (!alwaysSaveNbt) {
             Map<String, Integer> counts = snapshotBlockInventory(level, pos);
             if (counts.isEmpty()) return;
         }
